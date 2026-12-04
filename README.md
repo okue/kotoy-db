@@ -23,9 +23,9 @@ SQL の結果
 
 | 配置 | クライアント | 読み取り | 書き込み・取引 |
 | --- | --- | --- | --- |
-| 単一ノード | [Python の KotoyDB](docs/single-node.md)、[Kotlin の KotoyClient](docs/kotlin-client.md) | get、scan、SQL SELECT | KVS と SQL DML を同じ Serializable 取引で使用可能 |
-| 固定3メンバーの Raft グループ | [Python の ClusterDB](docs/cluster.md) | get、SQL SELECT。Strong・Session・Eventual を選択可能 | 複数キーの KVS 取引。要求 UUID で結果を照会可能 |
-| 複数の Raft グループ | [Python の RangeDB](docs/ranges.md) | Strong の get、範囲をまたぐ scan と SQL SELECT | キー範囲の分割、グループをまたぐ Serializable な KVS 取引 |
+| 単一ノード | [Python の KotoyDB](docs/guides/single-node.md)、[Kotlin の KotoyClient](docs/guides/kotlin-client.md) | get、scan、SQL SELECT | KVS と SQL DML を同じ Serializable 取引で使用可能 |
+| 固定3メンバーの Raft グループ | [Python の ClusterDB](docs/guides/cluster.md) | get、SQL SELECT。Strong・Session・Eventual を選択可能 | 複数キーの KVS 取引。要求 UUID で結果を照会可能 |
+| 複数の Raft グループ | [Python の RangeDB](docs/guides/ranges.md) | Strong の get、範囲をまたぐ scan と SQL SELECT | キー範囲の分割、グループをまたぐ Serializable な KVS 取引 |
 
 分散構成は同一ホストのループバックで検証しています。`ClusterDB` と `RangeDB` は別の名前空間を使います。同じグループを指定しても、片方のクライアントで作った行はもう片方から見えません。
 
