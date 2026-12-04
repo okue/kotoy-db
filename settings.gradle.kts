@@ -3,4 +3,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "kotoy-db"
-include("storage-api", "storage", "sql", "cli", "raft")
+include("storage-api", "storage", "sql", "cli", "raft", "client")

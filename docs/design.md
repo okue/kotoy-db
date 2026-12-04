@@ -1,6 +1,14 @@
 # kotoy-db の設計
 
+## 接続とデータ配置
+
+![単一ノード、単一 Raft グループ、範囲分割時のクライアント接続と RocksDB の配置](images/architecture.svg)
+
+右列は `m` で範囲を分割した例。コーディネーターのグループがカタログと取引の確定結果も保存する。
+
 ## モジュール構成
+
+Kotlin の `client` モジュールは JSON Lines を使って CLI サーバーに TCP 接続する。ストレージや SQL の実装をクライアントに組み込む必要はない。
 
 矢印は本番コードの Gradle プロジェクト依存を示す。CLI と Raft ノードの起動時に RocksDB 実装を選ぶ。SQL のテストでは実際の RocksDB を使う。
 

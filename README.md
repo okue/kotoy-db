@@ -31,12 +31,9 @@ SQL の結果
 
 ## ガイド
 
-- [単一ノード](docs/single-node.md) — Python の導入、KVS と SQL の併用、複数接続、バックアップと復元
-- [Raft グループ](docs/cluster.md) — 3メンバーの起動、読み取り整合性、更新の再送
-- [範囲分割](docs/ranges.md) — 2グループの構成、範囲をまたぐ取引、停止後の復旧
-- [設計](docs/design.md) — モジュール境界、キー形式、SQL pushdown、複製ログ
-- [性能測定](docs/performance.md) — 単一ノードの測定条件と再現手順
-- [ロードマップ](docs/roadmap.md) — 実装済みの機能と今後の検証項目
+Kotlin/JVM アプリは `KotoyClient` で単一ノードに TCP 接続できます。[Kotlin クライアントの導入例](docs/kotlin-client.md)
+
+Python クライアント、分散構成、設計、性能測定の各ガイドは[ドキュメント目次](docs/README.md)から参照できます。
 
 ## 開発時の検証
 
