@@ -1,22 +1,16 @@
 # kotoy-db
 
-Kotlin/JVM製の組み込みキーバリューデータベース。RocksDB に保存したUTF-8文字列のキーと値を、CLI・Python・SQLから扱えます。
+Kotlin/JVM 製のキーバリューデータベース。文字列のキーと値を RocksDB に保存し、同じデータを KVS と SQL から扱えます。
 
-## 現在できること
+## 利用形態
 
-1つの DB ディレクトリを1プロセスが開き、KVS と SQL が同じデータを読み書きします。
+| Python クライアント | 配置 | 読み取り | 書き込み・取引 |
+| --- | --- | --- | --- |
+| `KotoyDB` | 単一ノード。標準入出力またはローカル TCP | get、scan、SQL SELECT | KVS と SQL DML を同じ Serializable 取引で使用可能 |
+| `ClusterDB` | 固定3メンバーの Raft グループ | get、SQL SELECT。Strong・Session・Eventual を選択可能 | KVS の複数キー取引。要求 UUID で結果を照会可能 |
+| `RangeDB` | 複数の Raft グループにキー範囲を配置 | Strong の get、範囲をまたぐ scan と SQL SELECT | 範囲分割、グループをまたぐ Serializable な KVS 取引 |
 
-| 用途 | 利用できる機能と範囲 |
-| --- | --- |
-| キーバリュー操作 | UTF-8 文字列の `get`・`put`・`delete` と、両端を含むキー範囲の `scan` |
-| SQL | `KV(K, V)` 表の SELECT、単一行 INSERT、キー指定 UPDATE・DELETE。キー等価検索と、対応するキー順の上位 N 件検索をストレージへ渡します。 |
-| 取引 | Python の同じ取引で KVS と SQL を併用できます。明示的な取引は Serializable で、コミット前に切断するとロールバックします。 |
-| 複数接続 | 同一マシンの複数クライアントが TCP で共有できます。長い取引の間は他のストレージ操作が待機します。 |
-| 永続化・復元 | RocksDB の同期 WAL と原子的な更新バッチを使用し、停止中の DB はチェックポイントから復元できます。 |
-
-KVS・SQL は単一ノードで利用できます。固定3ノードの分散 KVS では、Python から複数キーの取引、Strong・Session・Eventual の get と SQL SELECT を利用できます。[Python の分散セッション](docs/design.md#分散-python-セッション) · [分散 KVS の操作](docs/design.md#分散-kvs-の操作) · [Raft の起動と状態確認](docs/design.md#固定3ノードの起動と状態確認) · [現行設計](docs/design.md) · [単一ノードの実測](docs/performance.md) · [実装ステップ](docs/roadmap.md)
-
-複数の Raft グループを使う場合は `RangeDB` でキー範囲を分割できます。範囲をまたぐ scan・SQL SELECT・Serializable な複数キー取引に対応します。[起動例と復旧の仕組み](docs/ranges.md)
+以下は単一ノードの使い方です。分散構成は現在、同一ホストのループバックで動作します。グループの起動方法と Python の利用例は構成別の手順にあります。[単一グループ](docs/design.md#固定3ノードの起動と状態確認) · [複数グループ](docs/ranges.md)
 
 ## ビルドと実行
 
@@ -88,14 +82,9 @@ DELETE FROM kv WHERE k = 'job/42'
 
 各文の結果は `ROWCOUNT` 列の1行です。INSERT はキー重複でエラー、UPDATE と DELETE は対象がなければ 0 を返します。Python の `db.transaction()` 内では SQL と KVS の変更をまとめてコミット・ロールバックできます。
 
-## 構成と保証
+## 単一ノードの永続化
 
-- `storage` が RocksJava を通して RocksDB を開き、KVS とトランザクションを提供します。
-- `sql` がCalciteの表 `KV(K VARCHAR, V VARCHAR)` を公開し、キー条件をストレージに渡します。
-- `cli` と `python` が同じストアの操作インターフェースを提供します。
-
-1プロセスがDBディレクトリを占有します。自動コミットのputとdelete、および明示的な取引のcommitはWAL同期後に成功を返します。新規 DB は空のディレクトリに作成し、その下の `kotoy-rocks-v1/` に保存します。
-
+1プロセスが DB ディレクトリを占有します。自動コミットの put・delete と明示的な取引の commit は WAL 同期後に成功を返します。新規 DB は空のディレクトリに作成し、その下の `kotoy-rocks-v1/` に保存します。
 
 ## トランザクション
 
@@ -120,4 +109,4 @@ with KotoyDB("./db") as db:
 
 チェックポイントは独立して開ける DB です。別の場所で復元するには、閉じたチェックポイントのディレクトリ全体をコピーし、コピー先を DB として開きます。同一ディスク上のコピーで媒体障害に備えることはできないため、バックアップは別媒体にも保存します。
 
-[単一ノードのベンチマークと再測定手順](docs/performance.md)
+[モジュール構成と設計](docs/design.md#モジュール構成) · [単一ノードのベンチマークと再測定手順](docs/performance.md) · [ロードマップと完了条件](docs/roadmap.md)

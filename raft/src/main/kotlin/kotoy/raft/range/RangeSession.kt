@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode
 import kotoy.raft.ClusterClient
 import kotoy.raft.json
 import kotoy.raft.localGroup
+import kotoy.sql.SqlSession
 import kotoy.raft.string
 import java.nio.file.Path
 import java.util.UUID
@@ -49,7 +50,12 @@ private fun RangeDatabase.execute(cmd: JsonNode): Any? {
         "query" -> {
             val params = cmd.path("params")
             require(params.isArray && params.all { it.isValueNode })
-            query(cmd.string("sql"), params.map { json.treeToValue(it, Any::class.java) })
+            val sql = cmd.string("sql")
+            val bindings = params.map { json.treeToValue(it, Any::class.java) }
+            consistentRead { reader ->
+                require(sql.trimStart().startsWith("SELECT", ignoreCase = true)) { "Expected SELECT" }
+                SqlSession(reader).use { it.query(sql, bindings) }
+            }
         }
         "receipt" -> receipt(id())
         "get" -> get(cmd.string("key"), epoch)

@@ -88,7 +88,7 @@ class RocksReplicaTest {
             it.apply(1, MutationBatch(listOf(Mutation("a", "old"), Mutation("b", "old"))))
         }
         val classpath = listOf(ReplicaCrashWriter::class.java, RocksReplica::class.java,
-            org.rocksdb.RocksDB::class.java, Unit::class.java)
+            MutationBatch::class.java, org.rocksdb.RocksDB::class.java, Unit::class.java)
             .map { Path.of(it.protectionDomain.codeSource.location.toURI()) }
             .joinToString(java.io.File.pathSeparator)
         for (boundary in listOf("before", "after")) {

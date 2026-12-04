@@ -2,7 +2,6 @@ package kotoy.raft.range
 
 import kotoy.raft.json
 import kotoy.storage.KeyValueReader
-import kotoy.sql.SqlSession
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
@@ -123,8 +122,8 @@ internal class RangeDatabase(private val home: String, private val groups: Map<S
         return read(epoch) { scanAt(it, low, high, limit, true) }
     }
 
-    fun query(sql: String, params: List<Any?>) = read(null) { state ->
-        require(sql.trimStart().startsWith("SELECT", ignoreCase = true)) { "Expected SELECT" }
+    /** The callback can be retried if the catalog changes. Consume the reader within the callback. */
+    fun <T> consistentRead(block: (KeyValueReader) -> T): T = read(null) { state ->
         val reader = object : KeyValueReader {
             override fun get(key: String) = groups.getValue(state.owner(key)).get(data + key)
             override fun scan(low: String?, high: String?) = buildMap {
@@ -132,7 +131,7 @@ internal class RangeDatabase(private val home: String, private val groups: Map<S
             }
             override fun <T> consistentRead(read: () -> T) = read()
         }
-        SqlSession(reader).use { it.query(sql, params) }
+        block(reader)
     }
 
     fun commit(id: UUID, epoch: Long, tx: Transaction): Outcome {

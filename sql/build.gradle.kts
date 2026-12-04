@@ -4,7 +4,8 @@ plugins {
 }
 
 dependencies {
-    api(project(":storage"))
+    api(project(":storage-api"))
+    testImplementation(project(":storage"))
     api("org.apache.calcite:calcite-core:1.40.0")
 }
 

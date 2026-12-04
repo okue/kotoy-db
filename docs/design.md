@@ -1,4 +1,34 @@
-# kotoy-db ストレージ設計
+# kotoy-db の設計
+
+## モジュール構成
+
+矢印は本番コードの Gradle プロジェクト依存を示す。CLI と Raft ノードの起動時に RocksDB 実装を選ぶ。SQL のテストでは実際の RocksDB を使う。
+
+```mermaid
+flowchart LR
+    cli[cli] --> sql[sql]
+    raft[raft] --> sql
+    cli --> storage[storage / RocksDB]
+    raft --> storage
+    storage --> api[storage-api]
+    sql --> api
+```
+
+| 変更したいこと | 主に扱う場所 | 守る契約 |
+| --- | --- | --- |
+| エンジンの追加 | 単一ノードは `StorageEngine` と `DatabaseStore`、複製は `ReplicatedStateMachine` を実装する | キー順・両端を含む走査・取引の原子性。複製ではログ位置と更新の同時永続化、チェックポイントからの再開も必要 |
+| SQL のプラン・pushdown | `sql` の `SqlSession` と Calcite アダプター | SELECT は `KeyValueReader`、DML は `KeyValueStore` を使う。エンジン固有の型は SQL に渡さない |
+| クライアント通信 | 単一ノードは `cli` の `DatabaseSession`、Python は `_transport.py` | セッションごとの操作順と切断時の終了処理を保つ |
+| 範囲分割・分散取引 | `raft.range` の `RangeDatabase` | グループごとの順序付き読み取り・ページ走査・原子的な比較更新を `RangeGroup` が提供する。読んだ結果はカタログの再検証後に返す |
+
+`RangeSession` は要求を解釈して SQL を実行する。範囲をまたぐ SELECT では、文全体を `RangeDatabase.consistentRead` の中で評価する。カタログが変わると文を再実行するため、このコールバックは読み取り専用とする。分割の移動順序、2相コミットの決定、再試行を引き継ぐ条件は範囲分割の設計にまとめた。[範囲分割と複数グループの取引](ranges.md)
+
+### モジュール変更時の互換性
+
+- `sql` の公開クラス `KeyValueTable` は Calcite の `FilterableTable` を実装する。この型を使う Kotlin 呼び出し元には Calcite が必要なので、Gradle では Calcite を API 依存にしている。
+- 範囲取引の `Catalog`、`Operation`、参加者の準備レコードは再起動後に JSON から復元する。フィールド名を変える場合は、既存カタログと進行中の取引も新しい実装で読めるようにする必要がある。復旧の検証箇所は [RangeRecoveryTest](../raft/src/test/kotlin/kotoy/raft/range/RangeRecoveryTest.kt) にある。
+
+## 単一ノードの保存形式
 
 CLI、Python、サーバーは RocksDB を使う。DB ディレクトリ直下の `kotoy-rocks-v1/` が kotoy のキーエンコードを識別し、その内部のファイルは RocksDB が管理する。新規作成には空のディレクトリを指定する。既存 DB を開くときは RocksDB の CURRENT を確認する。
 
@@ -26,7 +56,7 @@ Python の `KotoyDB` は操作とトランザクション単位の排他制御�
 
 ### ストレージと SQL の境界
 
-CLI の入口がエンジンを1回選ぶ。起動とチェックポイントコマンドは `StorageEngine.open` を呼び、返された `DatabaseStore` の寿命を管理する。エンジンを追加する際は open の新規作成可否、チェックポイント、close と KVS の契約を実装する。現在の選択は RocksDB で、実行時のエンジン選択オプションは未提供。セッションと SQL アダプターは `KeyValueStore` を通して読み書きする。条件付き更新の原子性、キー順と範囲の両端を含むこと、トランザクションの所有権はこの境界の契約となる。flush と compaction は RocksDB が管理する。
+CLI の入口がエンジンを1回選ぶ。起動とチェックポイントコマンドは `StorageEngine.open` を呼び、返された `DatabaseStore` の寿命を管理する。エンジンを追加する際は open の新規作成可否、チェックポイント、close と KVS の契約を実装する。現在の選択は RocksDB で、実行時のエンジン選択オプションは未提供。セッションは読み書き可能なストアを受け取り、SQL の表には読み取りインターフェースを渡す。条件付き更新の原子性、キー順と範囲の両端を含むこと、トランザクションの所有権はこの境界の契約となる。flush と compaction は RocksDB が管理する。
 
 Calcite の SELECT は実行開始から結果の読み出し完了まで、ストレージの `consistentRead` 内で同じ状態を読む。RocksDB 実装はこの間ストアのロックを保持し、並行する他の接続の読み書きは待機する。専用の上位 N 件検索は1回の `orderedScan` 内で完結する。
 

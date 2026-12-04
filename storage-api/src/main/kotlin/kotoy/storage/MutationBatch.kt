@@ -12,7 +12,7 @@ data class Mutation(val key: String, val value: String?) {
     }
 }
 
-internal fun validatedKeySize(key: String): Int {
+fun validatedKeySize(key: String): Int {
     val size = key.encodeToByteArray(throwOnInvalidSequence = true).size
     require(size <= 65536) { "Key exceeds 64 KiB" }
     return size
@@ -30,6 +30,6 @@ class MutationBatch(updates: Collection<Mutation>) {
     }
 
     companion object {
-        internal const val MAX_BYTES = 64L * 1024 * 1024
+        const val MAX_BYTES = 64L * 1024 * 1024
     }
 }
