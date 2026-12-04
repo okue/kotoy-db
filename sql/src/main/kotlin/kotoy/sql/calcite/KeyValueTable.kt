@@ -1,6 +1,6 @@
 package kotoy.sql.calcite
 
-import kotoy.storage.KeyValueStore
+import kotoy.storage.KeyValueReader
 import org.apache.calcite.DataContext
 import org.apache.calcite.linq4j.Enumerable
 import org.apache.calcite.linq4j.Linq4j
@@ -12,7 +12,7 @@ import org.apache.calcite.schema.impl.AbstractTable
 import org.apache.calcite.sql.SqlKind
 import org.apache.calcite.sql.type.SqlTypeName
 
-class KeyValueTable(private val store: KeyValueStore) : AbstractTable(), FilterableTable {
+class KeyValueTable(private val store: KeyValueReader) : AbstractTable(), FilterableTable {
     override fun getRowType(factory: RelDataTypeFactory) = factory.builder()
         .add("K", SqlTypeName.VARCHAR).add("V", SqlTypeName.VARCHAR).build()
 

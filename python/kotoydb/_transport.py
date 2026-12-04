@@ -10,13 +10,13 @@ class KotoyError(RuntimeError):
 
 
 class JsonLinesTransport:
-    def __init__(self, directory, executable, port):
+    def __init__(self, directory, executable, port, *, command=None):
         self.closed = False
         self._resources = ExitStack()
         try:
             if port is None:
                 proc = self._resources.enter_context(subprocess.Popen(
-                    [executable, directory, "session"], stdin=subprocess.PIPE,
+                    command or [executable, directory, "session"], stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, text=True, encoding="utf-8",
                 ))
                 self._reader, self._writer = proc.stdout, proc.stdin

@@ -1,6 +1,6 @@
 package kotoy.sql
 
-import kotoy.storage.KeyValueStore
+import kotoy.storage.KeyValueReader
 
 // Fixed projection and bound string parameters only. Calcite handles other SQL.
 private const val bounds = """(?:K\s+BETWEEN\s+\?\s+AND\s+\?|K\s*>=\s*\?\s+AND\s+K\s*<=\s*\?)"""
@@ -10,7 +10,7 @@ private val orderedKeys = Regex(
         """\s+ORDER\s+BY\s+K(?:\s+(?<direction>ASC|DESC))?\s+LIMIT\s+(?<limit>[0-9]+)\s*"""
 )
 
-internal fun orderedKeyQuery(store: KeyValueStore, sql: String, bindings: List<Any?>): QueryResult? {
+internal fun orderedKeyQuery(store: KeyValueReader, sql: String, bindings: List<Any?>): QueryResult? {
     val groups = orderedKeys.matchEntire(sql)?.groups ?: return null
     val limit = groups["limit"]?.value?.toIntOrNull() ?: return null
     val count = when {

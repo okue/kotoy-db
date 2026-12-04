@@ -1,5 +1,7 @@
 package kotoy.storage.rocks
 
+import kotoy.storage.Mutation
+import kotoy.storage.MutationBatch
 import kotoy.storage.DatabaseStore
 import kotoy.storage.StorageEngine
 import org.rocksdb.Checkpoint
@@ -20,10 +22,8 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
         override fun open(directory: Path, createIfMissing: Boolean) = RocksStore(directory, createIfMissing)
     }
 
-    private data class Edit(val value: String?, val size: Int)
-
     private val lock = ReentrantLock(true)
-    private var pending: TreeMap<String, Edit>? = null
+    private var pending: TreeMap<String, Mutation>? = null
     private var pendingBytes = 0L
     private var closed = false
     private val db: RocksDB
@@ -46,20 +46,9 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
         syncWrites = WriteOptions().setSync(true)
     }
 
-    private fun keySize(key: String): Int {
-        val size = key.encodeToByteArray(throwOnInvalidSequence = true).size
-        require(size <= 65536) { "Key exceeds 64 KiB" }
-        return size
-    }
-
-    private fun keyBytes(key: String): ByteArray {
-        keySize(key)
-        return key.toByteArray(Charsets.UTF_16BE)
-    }
-
     override fun get(key: String): String? = lock.withLock {
         check(!closed)
-        val bytes = keyBytes(key)
+        val bytes = encodedKey(key)
         pending?.get(key)?.let { return it.value }
         db.get(bytes)?.decodeToString()
     }
@@ -69,19 +58,15 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
 
     private fun update(key: String, value: String?) = lock.withLock {
         check(!closed)
-        val keySize = keySize(key)
-        val bytes = value?.encodeToByteArray(throwOnInvalidSequence = true)
-        require(bytes == null || bytes.size <= 16 * 1024 * 1024) { "Value exceeds 16 MiB" }
+        val mutation = Mutation(key, value)
         val writes = pending
         if (writes != null) {
-            val size = 8 + keySize + (bytes?.size ?: 0)
-            val total = pendingBytes - (writes[key]?.size ?: 0) + size
-            require(total <= 64L * 1024 * 1024) { "Transaction exceeds 64 MiB" }
-            writes[key] = Edit(value, size)
+            val total = pendingBytes - (writes[key]?.size ?: 0) + mutation.size
+            require(total <= MutationBatch.MAX_BYTES) { "Transaction exceeds 64 MiB" }
+            writes[key] = mutation
             pendingBytes = total
         } else {
-            val encodedKey = key.toByteArray(Charsets.UTF_16BE)
-            if (bytes == null) db.delete(syncWrites, encodedKey) else db.put(syncWrites, encodedKey, bytes)
+            persist(MutationBatch(listOf(mutation)))
         }
     }
 
@@ -102,8 +87,8 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
     override fun orderedScan(low: String?, high: String?, descending: Boolean, limit: Int, valueEquals: String?): Map<String, String> = lock.withLock {
         check(!closed)
         require(limit >= 0)
-        val lower = low?.let(::keyBytes)
-        val upper = high?.let(::keyBytes)
+        val lower = low?.let(::encodedKey)
+        val upper = high?.let(::encodedKey)
         if (limit == 0 || (low != null && high != null && low > high)) return emptyMap()
         val edits = pending?.let { writes ->
             val tail = if (low == null) writes else writes.tailMap(low, true)
@@ -171,7 +156,7 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
         }
     }
 
-    private fun ownedWrites(): TreeMap<String, Edit> {
+    private fun ownedWrites(): TreeMap<String, Mutation> {
         check(lock.isHeldByCurrentThread) { "No transaction owned by this thread" }
         return checkNotNull(pending) { "No active transaction" }
     }
@@ -180,17 +165,17 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
         val writes = ownedWrites()
         try {
             if (writes.isEmpty()) return
-            WriteBatch().use { batch ->
-                for ((key, edit) in writes) {
-                    val bytes = edit.value?.toByteArray(Charsets.UTF_8)
-                    val encodedKey = key.toByteArray(Charsets.UTF_16BE)
-                    if (bytes == null) batch.delete(encodedKey) else batch.put(encodedKey, bytes)
-                }
-                db.write(syncWrites, batch)
-            }
+            persist(MutationBatch(writes.values))
         } finally {
             pending = null
             lock.unlock()
+        }
+    }
+
+    private fun persist(updates: MutationBatch) {
+        WriteBatch().use { batch ->
+            batch.append(updates)
+            db.write(syncWrites, batch)
         }
     }
 

@@ -3,6 +3,7 @@ package kotoy.sql
 import kotoy.sql.calcite.KeyValueDml
 import kotoy.sql.calcite.KeyValueTable
 
+import kotoy.storage.KeyValueReader
 import kotoy.storage.KeyValueStore
 import org.apache.calcite.jdbc.CalciteConnection
 import java.sql.DriverManager
@@ -10,8 +11,8 @@ import java.sql.PreparedStatement
 
 data class QueryResult(val columns: List<String>, val rows: List<List<Any?>>)
 
-class SqlSession(private val store: KeyValueStore) : AutoCloseable {
-    private val dml = KeyValueDml(store)
+class SqlSession(private val store: KeyValueReader) : AutoCloseable {
+    private val dml = (store as? KeyValueStore)?.let(::KeyValueDml)
     private val jdbc = lazy {
         val conn = DriverManager.getConnection("jdbc:calcite:")
         conn.unwrap(CalciteConnection::class.java).rootSchema.add("KV", KeyValueTable(store))
@@ -33,7 +34,7 @@ class SqlSession(private val store: KeyValueStore) : AutoCloseable {
         if (sql.contains("limit", ignoreCase = true)) {
             orderedKeyQuery(store, sql, bindings)?.let { return it }
         }
-        val count = dml.execute(sql, bindings)
+        val count = dml?.execute(sql, bindings)
         if (count != null) return QueryResult(listOf("ROWCOUNT"), listOf(listOf(count)))
         val stmt = prepare(sql)
         require(bindings.size == stmt.parameterMetaData.parameterCount) { "SQL parameter count mismatch" }

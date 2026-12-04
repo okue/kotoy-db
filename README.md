@@ -14,7 +14,9 @@ Kotlin/JVM製の組み込みキーバリューデータベース。RocksDB に�
 | 複数接続 | 同一マシンの複数クライアントが TCP で共有できます。長い取引の間は他のストレージ操作が待機します。 |
 | 永続化・復元 | RocksDB の同期 WAL と原子的な更新バッチを使用し、停止中の DB はチェックポイントから復元できます。 |
 
-現在は単一ノード版です。3ノード複製・範囲分割・分散取引は計画段階です。[現行設計](docs/design.md) · [単一ノードの実測](docs/performance.md) · [実装ステップ](docs/roadmap.md)
+KVS・SQL は単一ノードで利用できます。固定3ノードの分散 KVS では、Python から複数キーの取引、Strong・Session・Eventual の get と SQL SELECT を利用できます。[Python の分散セッション](docs/design.md#分散-python-セッション) · [分散 KVS の操作](docs/design.md#分散-kvs-の操作) · [Raft の起動と状態確認](docs/design.md#固定3ノードの起動と状態確認) · [現行設計](docs/design.md) · [単一ノードの実測](docs/performance.md) · [実装ステップ](docs/roadmap.md)
+
+複数の Raft グループを使う場合は `RangeDB` でキー範囲を分割できます。範囲をまたぐ scan・SQL SELECT・Serializable な複数キー取引に対応します。[起動例と復旧の仕組み](docs/ranges.md)
 
 ## ビルドと実行
 

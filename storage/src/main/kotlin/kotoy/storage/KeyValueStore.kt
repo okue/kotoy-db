@@ -1,10 +1,8 @@
 package kotoy.storage
 
-/** UTF-8 string store. Transactions are serializable and owned by the calling thread. */
-interface KeyValueStore {
+/** Ordered UTF-8 string data readable by the SQL layer. */
+interface KeyValueReader {
     fun get(key: String): String?
-    fun put(key: String, value: String)
-    fun delete(key: String)
 
     /** Returns live entries in JVM string order, including both bounds. Null bounds are open. */
     fun scan(low: String? = null, high: String? = null): Map<String, String>
@@ -19,14 +17,21 @@ interface KeyValueStore {
         return ordered.asSequence().filter { valueEquals == null || it.value == valueEquals }.take(limit).associate { it.toPair() }
     }
 
+    /** All reads in the callback see a single state, including edits owned by the caller. */
+    fun <T> consistentRead(read: () -> T): T
+
+}
+
+/** Serializable transactions are owned by the calling thread. */
+interface KeyValueStore : KeyValueReader {
+    fun put(key: String, value: String)
+    fun delete(key: String)
+
     /** Atomically inserts a missing key and reports whether it was inserted. */
     fun putIfAbsent(key: String, value: String): Boolean
 
     /** Atomically replaces an existing value (null deletes it) and reports whether the key existed. */
     fun updateIfPresent(key: String, value: String?): Boolean
-
-    /** All reads in the callback see a single state, including edits owned by the caller. */
-    fun <T> consistentRead(read: () -> T): T
 
     fun begin()
     fun commit()

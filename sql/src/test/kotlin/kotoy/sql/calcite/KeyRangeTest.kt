@@ -1,5 +1,8 @@
 package kotoy.sql.calcite
 
+import kotoy.storage.Mutation
+import kotoy.storage.MutationBatch
+import kotoy.storage.rocks.RocksReplica
 import kotoy.sql.SqlSession
 import kotoy.storage.KeyValueStore
 import kotoy.storage.rocks.RocksStore
@@ -53,6 +56,33 @@ class KeyRangeTest {
                 }
             } finally {
                 pool.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun replicationBatchMatchesMixedSqlAndKvCommit() {
+        RocksStore(folder.newFolder("local").toPath()).use { db ->
+            RocksReplica.open(folder.newFolder("replica").toPath()).use { replica ->
+                db.put("obsolete", "")
+                replica.apply(1, MutationBatch(listOf(Mutation("obsolete", ""))))
+                SqlSession(db).use { sql ->
+                    db.begin()
+                    sql.query("INSERT INTO kv VALUES ('discard', 'temp')", emptyList())
+                    db.rollback()
+                    db.begin()
+                    db.put("k", "first")
+                    sql.query("UPDATE kv SET v = 'final' WHERE k = 'k'", emptyList())
+                    sql.query("DELETE FROM kv WHERE k = 'obsolete'", emptyList())
+                    db.put("empty", "")
+                    db.commit()
+                }
+                replica.apply(2, MutationBatch(listOf(
+                    Mutation("obsolete", null), Mutation("k", "final"), Mutation("empty", "")
+                )))
+                for (key in listOf("obsolete", "k", "empty", "discard")) {
+                    assertEquals(db.get(key), replica.get(key))
+                }
+                assertEquals(mapOf("empty" to "", "k" to "final"), db.scan())
             }
         }
     }
