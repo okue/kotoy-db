@@ -1,10 +1,15 @@
 # 単一ノードの利用ガイド
 
-リポジトリのルートで `./gradlew :cli:installDist` を実行します。以下のシェル例は同じディレクトリから実行してください。
+JDK 25 を用意し、リポジトリのルートで `./gradlew :cli:installDist` を実行します。以下のシェル例は同じディレクトリから実行してください。
 
 ## Python
 
-`python3 -m pip install -e ./python` でインストールできます。ソースツリー外で使うときはCLIの場所を環境変数 `KOTOY_BIN` で指定します。
+Python 3.9 以降の環境で次を実行します。`KOTOY_BIN` に絶対パスを設定すると、別のディレクトリからも CLI を起動できます。
+
+```sh
+python3 -m pip install -e ./python
+export KOTOY_BIN="$PWD/cli/build/install/kotoy/bin/kotoy"
+```
 
 ```python
 from kotoydb import KotoyDB
@@ -36,11 +41,9 @@ DB のあるマシンでサーバーを起動します。ポート `0` を指定
 ./cli/build/install/kotoy/bin/kotoy ./db serve 8765
 ```
 
-各 Python プロセスから同じポートに接続します。
+サーバーを起動したまま、別の端末で次の Python コードを実行します。Kotlin からも同じポートに接続できます。[Kotlin の接続例](kotlin-client.md#接続して書き込む)
 
 ```python
-from kotoydb import KotoyDB
-
 from kotoydb import KotoyDB
 
 with KotoyDB.connect(8765) as db:

@@ -21,19 +21,17 @@ SQL の結果
 
 ## 利用形態
 
-| Python クライアント | 配置 | 読み取り | 書き込み・取引 |
+| 配置 | クライアント | 読み取り | 書き込み・取引 |
 | --- | --- | --- | --- |
-| `KotoyDB` | 単一ノード。標準入出力またはローカル TCP | get、scan、SQL SELECT | KVS と SQL DML を同じ Serializable 取引で使用可能 |
-| `ClusterDB` | 固定3メンバーの Raft グループ | get、SQL SELECT。Strong・Session・Eventual を選択可能 | KVS の複数キー取引。要求 UUID で結果を照会可能 |
-| `RangeDB` | 複数の Raft グループにキー範囲を配置 | Strong の get、範囲をまたぐ scan と SQL SELECT | 範囲分割、グループをまたぐ Serializable な KVS 取引 |
+| 単一ノード | [Python の KotoyDB](docs/single-node.md)、[Kotlin の KotoyClient](docs/kotlin-client.md) | get、scan、SQL SELECT | KVS と SQL DML を同じ Serializable 取引で使用可能 |
+| 固定3メンバーの Raft グループ | [Python の ClusterDB](docs/cluster.md) | get、SQL SELECT。Strong・Session・Eventual を選択可能 | 複数キーの KVS 取引。要求 UUID で結果を照会可能 |
+| 複数の Raft グループ | [Python の RangeDB](docs/ranges.md) | Strong の get、範囲をまたぐ scan と SQL SELECT | キー範囲の分割、グループをまたぐ Serializable な KVS 取引 |
 
 分散構成は同一ホストのループバックで検証しています。`ClusterDB` と `RangeDB` は別の名前空間を使います。同じグループを指定しても、片方のクライアントで作った行はもう片方から見えません。
 
 ## ガイド
 
-Kotlin/JVM アプリは `KotoyClient` で単一ノードに TCP 接続できます。[Kotlin クライアントの導入例](docs/kotlin-client.md)
-
-Python クライアント、分散構成、設計、性能測定の各ガイドは[ドキュメント目次](docs/README.md)から参照できます。
+[ドキュメント目次](docs/README.md)から、起動手順、障害時の復旧、アーキテクチャ図、性能測定に進めます。
 
 ## 開発時の検証
 

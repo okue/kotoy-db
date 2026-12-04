@@ -4,9 +4,18 @@
 
 ## 起動と利用
 
-`./gradlew :raft:installDist` を実行し、[3メンバーの起動手順](cluster.md#固定3ノードの起動と状態確認)に従って2グループを起動する。それぞれに別のグループ UUID、3つのポート、3つのデータディレクトリを指定する。次の例では2グループ・計6プロセスを同じマシンで動かす。すべての RangeDB クライアントが同じグループに到達できるよう、分割先を事前にトポロジーファイルへ登録する。
+以下は初めて分割する場合の例です。同じホストに2グループ、計6メンバーを起動します。
 
-`topology.json` の例
+1. [Raft グループの利用ガイド](cluster.md)の手順で CLI と Python クライアントを用意し、ポート 7911〜7913 の3メンバーを起動します。そのまま稼働させておきます。
+2. リポジトリのルートを開いた端末をさらに3つ用意し、次のコマンドを各端末で1行ずつ実行します。こちらが分割先のグループです。
+
+```sh
+raft/build/install/kotoy-raft/bin/kotoy-raft ./raft-b1 03cb0823-460c-42c5-9548-9ef18bf3f21f 1 7921 7922 7923
+raft/build/install/kotoy-raft/bin/kotoy-raft ./raft-b2 03cb0823-460c-42c5-9548-9ef18bf3f21f 2 7921 7922 7923
+raft/build/install/kotoy-raft/bin/kotoy-raft ./raft-b3 03cb0823-460c-42c5-9548-9ef18bf3f21f 3 7921 7922 7923
+```
+
+Python を実行するディレクトリに、次の内容で `topology.json` を保存します。グループ UUID とポート順は起動時の引数に合わせます。
 
 ```json
 {
@@ -17,6 +26,10 @@
   }
 }
 ```
+
+## 範囲を分割して取引する
+
+新規の DB で実行してください。`account/m` を境界に分割してから、別々のグループに配置された口座の間で 10 を移します。
 
 ```python
 from uuid import uuid4
@@ -39,6 +52,8 @@ with RangeDB("topology.json") as db:
     print(db.scan("account/a", "account/z", limit=2))
     print(db.query("SELECT k, v FROM kv ORDER BY k LIMIT 2"))
 ```
+
+最後の scan は `[("account/a", "90"), ("account/z", "10")]` を返します。再接続して結果だけを確認する場合は、同じトポロジーで `db.scan` を実行します。
 
 コーディネーター UUID が論理 DB を識別する。同じトポロジーで再接続すれば同じデータが見える。既存の `ClusterDB` と `RangeDB` は名前空間が独立している。分割で移動する対象は `RangeDB` に保存した行である。複数グループの読取りは Strong、SQL は自動コミットの SELECT に対応する。単一グループの Session・Eventual は引き続き `ClusterDB` で使える。
 
