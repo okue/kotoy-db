@@ -22,21 +22,9 @@ CLI・Python・サーバーの既定エンジンは RocksDB。単一ノードの
 | ✓ 完了 | S3.2 | 別接続がロックを待つ状態で停止する | 再オープン後のデータが最後の確定状態と一致する。 |
 | ✓ 完了 | S3.3 | チェックポイントを別ファイルシステムへコピーする | 別マウントのコピーからキー・値・順序・SQL 結果を復元できた。 |
 
-[範囲走査の設計](design.md#キー順の上位-n-件) · [測定条件と数値](performance.md) · [統合テスト](../python/test_client.py) · [復元手順](../README.md#チェックポイントと復元)
+[範囲走査の設計](design.md#キー順の上位-n-件) · [測定条件と数値](performance.md) · [統合テスト](../python/test_client.py) · [復元手順](single-node.md#チェックポイントと復元)
 
-## 単一ノードのエンジン選定
-
-RocksDB を採用した。以下は選定時の比較。
-
-| 候補 | kotoy-db での判断 |
-| --- | --- |
-| RocksDB / RocksJava | 順序付き KV、seek 可能なイテレータ、原子的な書き込みバッチ、同期 WAL を既存の KVS と Calcite の下に置ける。JNI 配布とネイティブリソース管理、長時間の compaction を含む性能検証は必要。[基本操作](https://github.com/facebook/rocksdb/wiki/Basic-Operations) · [Java バインディング](https://github.com/facebook/rocksdb/wiki/RocksJava-Basics) |
-| SQLite / JDBC | 同一プロセス内で永続化と Serializable を得やすく、WAL モードでは読み手と書き手が並行できる。既存構成では Calcite から SQL テーブル上の KV を呼ぶ二段構成になる。SQL 処理まで SQLite に委ねる方針なら再検討する。[分離レベル](https://www.sqlite.org/isolation.html) · [JDBC ドライバ](https://github.com/xerial/sqlite-jdbc) |
-| LMDB / LmdbJava | 順序付き KV とカーソルが適合する。一方、標準構成のキー長上限は511バイト。現行の64 KiBキーと範囲順序をそのまま扱う用途には追加設計が必要。[LMDB 実装の MDB_MAXKEYSIZE](https://github.com/LMDB/lmdb/blob/mdb.master/libraries/liblmdb/mdb.c) · [Java バインディング](https://github.com/lmdbjava/lmdbjava) |
-
-## 分散化に進む順序
-
-**D1〜D4 は完了**。まず全キーを1つの Raft グループに置く。D1.1〜D1.3 は1プロセスで検証し、ネットワーク障害とストレージの不具合を切り分けられるようにする。
+## 分散機能の実装と検証
 
 ### D1　3ノードで確定済み更新を複製する
 
@@ -81,4 +69,11 @@ RocksDB を採用した。以下は選定時の比較。
 
 2グループ・計6メンバーで分割と2相コミットの復旧を検証した。[複数グループの設計・検証条件](ranges.md)
 
-複数ホストでの業務利用前には、接続の認証・暗号化、ノード交換、クラスタ全体のバックアップ復元を個別に検証する。[通信とセッションの境界](design.md#クライアント通信とセッション)
+## 今後の検証項目
+
+| 状態 | 項目 | 確認したいこと |
+| --- | --- | --- |
+| 未検証 | 分散性能 | 単一グループと複数グループで、並列クライアント数ごとのスループットと応答時間を測る |
+| 未検証 | 複数ホスト運用 | ホスト間の接続設定、認証・暗号化、停止したメンバーの交換を検証する |
+| 未検証 | クラスタ全体のバックアップ | 配置情報・参加者データ・確定結果を一緒に復元し、取引の整合性を確認する |
+| 未設計 | 再送結果の保持期間 | 要求 ID ごとの保存期間と、クライアントが同じ要求を再送できる期限を定める |
