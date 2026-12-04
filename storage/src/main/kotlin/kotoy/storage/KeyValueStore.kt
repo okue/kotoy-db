@@ -25,6 +25,9 @@ interface KeyValueStore {
     /** Atomically replaces an existing value (null deletes it) and reports whether the key existed. */
     fun updateIfPresent(key: String, value: String?): Boolean
 
+    /** All reads in the callback see a single state, including edits owned by the caller. */
+    fun <T> consistentRead(read: () -> T): T
+
     fun begin()
     fun commit()
     fun rollback()

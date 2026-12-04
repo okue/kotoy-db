@@ -20,8 +20,11 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
         override fun open(directory: Path, createIfMissing: Boolean) = RocksStore(directory, createIfMissing)
     }
 
+    private data class Edit(val value: String?, val size: Int)
+
     private val lock = ReentrantLock(true)
-    private var pending: TreeMap<String, String?>? = null
+    private var pending: TreeMap<String, Edit>? = null
+    private var pendingBytes = 0L
     private var closed = false
     private val db: RocksDB
     private val syncWrites: WriteOptions
@@ -43,15 +46,21 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
         syncWrites = WriteOptions().setSync(true)
     }
 
+    private fun keySize(key: String): Int {
+        val size = key.encodeToByteArray(throwOnInvalidSequence = true).size
+        require(size <= 65536) { "Key exceeds 64 KiB" }
+        return size
+    }
+
     private fun keyBytes(key: String): ByteArray {
-        require(key.encodeToByteArray(throwOnInvalidSequence = true).size <= 65536) { "Key exceeds 64 KiB" }
+        keySize(key)
         return key.toByteArray(Charsets.UTF_16BE)
     }
 
     override fun get(key: String): String? = lock.withLock {
         check(!closed)
         val bytes = keyBytes(key)
-        pending?.let { if (it.containsKey(key)) return it[key] }
+        pending?.get(key)?.let { return it.value }
         db.get(bytes)?.decodeToString()
     }
 
@@ -60,13 +69,20 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
 
     private fun update(key: String, value: String?) = lock.withLock {
         check(!closed)
-        val encodedKey = keyBytes(key)
+        val keySize = keySize(key)
         val bytes = value?.encodeToByteArray(throwOnInvalidSequence = true)
         require(bytes == null || bytes.size <= 16 * 1024 * 1024) { "Value exceeds 16 MiB" }
         val writes = pending
-        if (writes != null) writes[key] = value
-        else if (bytes == null) db.delete(syncWrites, encodedKey)
-        else db.put(syncWrites, encodedKey, bytes)
+        if (writes != null) {
+            val size = 8 + keySize + (bytes?.size ?: 0)
+            val total = pendingBytes - (writes[key]?.size ?: 0) + size
+            require(total <= 64L * 1024 * 1024) { "Transaction exceeds 64 MiB" }
+            writes[key] = Edit(value, size)
+            pendingBytes = total
+        } else {
+            val encodedKey = key.toByteArray(Charsets.UTF_16BE)
+            if (bytes == null) db.delete(syncWrites, encodedKey) else db.put(syncWrites, encodedKey, bytes)
+        }
     }
 
     override fun putIfAbsent(key: String, value: String): Boolean = lock.withLock {
@@ -86,6 +102,8 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
     override fun orderedScan(low: String?, high: String?, descending: Boolean, limit: Int, valueEquals: String?): Map<String, String> = lock.withLock {
         check(!closed)
         require(limit >= 0)
+        val lower = low?.let(::keyBytes)
+        val upper = high?.let(::keyBytes)
         if (limit == 0 || (low != null && high != null && low > high)) return emptyMap()
         val edits = pending?.let { writes ->
             val tail = if (low == null) writes else writes.tailMap(low, true)
@@ -97,9 +115,9 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
         val result = LinkedHashMap<String, String>()
         db.newIterator().use { iter ->
             if (descending) {
-                if (high == null) iter.seekToLast() else iter.seekForPrev(high.toByteArray(Charsets.UTF_16BE))
+                if (upper == null) iter.seekToLast() else iter.seekForPrev(upper)
             } else {
-                if (low == null) iter.seekToFirst() else iter.seek(low.toByteArray(Charsets.UTF_16BE))
+                if (lower == null) iter.seekToFirst() else iter.seek(lower)
             }
             fun currentKey(): String? {
                 if (!iter.isValid) return null
@@ -116,7 +134,7 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
                 val visibleValue: String?
                 if (takeEdit) {
                     visibleKey = change.key
-                    visibleValue = change.value
+                    visibleValue = change.value.value
                     edit = nextEdit()
                 } else {
                     visibleKey = checkNotNull(key)
@@ -135,19 +153,25 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
         result
     }
 
+    override fun <T> consistentRead(read: () -> T): T = lock.withLock {
+        check(!closed)
+        read()
+    }
+
     override fun begin() {
         lock.lock()
         try {
             check(!closed)
             check(pending == null) { "Nested transaction" }
             pending = TreeMap()
+            pendingBytes = 0
         } catch (e: Throwable) {
             lock.unlock()
             throw e
         }
     }
 
-    private fun ownedWrites(): TreeMap<String, String?> {
+    private fun ownedWrites(): TreeMap<String, Edit> {
         check(lock.isHeldByCurrentThread) { "No transaction owned by this thread" }
         return checkNotNull(pending) { "No active transaction" }
     }
@@ -157,11 +181,8 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
         try {
             if (writes.isEmpty()) return
             WriteBatch().use { batch ->
-                var size = 0L
-                for ((key, value) in writes) {
-                    val bytes = value?.toByteArray(Charsets.UTF_8)
-                    size += 8 + key.toByteArray(Charsets.UTF_8).size + (bytes?.size ?: 0)
-                    require(size <= 64L * 1024 * 1024) { "Transaction exceeds 64 MiB" }
+                for ((key, edit) in writes) {
+                    val bytes = edit.value?.toByteArray(Charsets.UTF_8)
                     val encodedKey = key.toByteArray(Charsets.UTF_16BE)
                     if (bytes == null) batch.delete(encodedKey) else batch.put(encodedKey, bytes)
                 }

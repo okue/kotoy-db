@@ -58,7 +58,8 @@ class KotoyDB:
             try:
                 yield self
             except BaseException:
-                self._call("rollback")
+                if self._transport is not None and not self._transport.closed:
+                    self._call("rollback")
                 raise
             else:
                 self._call("commit")

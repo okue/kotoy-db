@@ -8,6 +8,39 @@ from kotoydb import KotoyDB, KotoyError
 
 
 class InteropTest(unittest.TestCase):
+    def test_interrupted_reply_discards_connection_and_aborts_transaction(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            with KotoyDB(directory) as db:
+                db.put("k", "old")
+                with self.assertRaises(KeyboardInterrupt):
+                    with db.transaction():
+                        db.put("k", "pending")
+                        with patch.object(db._transport, "_read", side_effect=KeyboardInterrupt):
+                            db.get("k")
+                with self.assertRaisesRegex(KotoyError, "connection closed"):
+                    db.get("k")
+            with KotoyDB(directory) as db:
+                self.assertEqual(db.get("k"), "old")
+
+    def test_unicode_literal_matches_binding(self):
+        with tempfile.TemporaryDirectory() as directory, KotoyDB(directory) as db:
+            db.put("完了🍵", "更新")
+            query = "SELECT v FROM kv WHERE k = "
+            self.assertEqual(db.query(query + "'完了🍵'")["rows"], [["更新"]])
+            self.assertEqual(db.query(query + "?", ["完了🍵"])["rows"], [["更新"]])
+
+    def test_scan_validates_both_bounds_before_early_return(self):
+        with tempfile.TemporaryDirectory() as directory, KotoyDB(directory) as db:
+            key = "é" * 32768
+            db.put(key, "")
+            self.assertEqual(db.scan(key, key), [[key, ""]])
+            for bounds in [(key + "a", ""), ("", key + "a")]:
+                with self.assertRaisesRegex(KotoyError, "Key exceeds"):
+                    db.scan(*bounds)
+                with self.assertRaisesRegex(KotoyError, "Key exceeds"):
+                    db.query("SELECT k,v FROM kv WHERE k BETWEEN ? AND ? ORDER BY k LIMIT 0", bounds)
+
     def test_wal_recovery(self):
         binary = os.environ["KOTOY_BIN"]
         with tempfile.TemporaryDirectory() as directory:

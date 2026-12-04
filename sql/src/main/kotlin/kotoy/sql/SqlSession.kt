@@ -39,12 +39,14 @@ class SqlSession(private val store: KeyValueStore) : AutoCloseable {
         require(bindings.size == stmt.parameterMetaData.parameterCount) { "SQL parameter count mismatch" }
         try {
             bindings.forEachIndexed { index, value -> stmt.setObject(index + 1, value) }
-            return stmt.executeQuery().use { rs ->
-                val meta = rs.metaData
-                val indices = 1..meta.columnCount
-                val columns = indices.map { meta.getColumnLabel(it) }
-                val rows = buildList { while (rs.next()) add(indices.map { rs.getObject(it) }) }
-                QueryResult(columns, rows)
+            return store.consistentRead {
+                stmt.executeQuery().use { rs ->
+                    val meta = rs.metaData
+                    val indices = 1..meta.columnCount
+                    val columns = indices.map { meta.getColumnLabel(it) }
+                    val rows = buildList { while (rs.next()) add(indices.map { rs.getObject(it) }) }
+                    QueryResult(columns, rows)
+                }
             }
         } catch (e: Exception) {
             lastQuery = null

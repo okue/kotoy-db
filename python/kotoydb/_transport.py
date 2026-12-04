@@ -11,6 +11,7 @@ class KotoyError(RuntimeError):
 
 class JsonLinesTransport:
     def __init__(self, directory, executable, port):
+        self.closed = False
         self._resources = ExitStack()
         try:
             if port is None:
@@ -36,13 +37,20 @@ class JsonLinesTransport:
         return json.loads(line)
 
     def call(self, op, **args):
+        if self.closed:
+            raise KotoyError("kotoy connection closed")
         message = json.dumps(dict(op=op, **args), allow_nan=False)
-        self._writer.write(message + "\n")
-        self._writer.flush()
-        reply = self._read()
+        try:
+            self._writer.write(message + "\n")
+            self._writer.flush()
+            reply = self._read()
+        except BaseException:
+            self.close()
+            raise
         if "error" in reply:
             raise KotoyError(reply["error"])
         return reply["result"]
 
     def close(self):
+        self.closed = True
         self._resources.close()
