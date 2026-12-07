@@ -37,8 +37,20 @@ internal class ClusterClient(group: RaftGroup, private val member: Int) : AutoCl
         val op = command.string("op")
         val mode = command.path("consistency").asText("strong")
         require(mode in setOf("strong", "session", "eventual"))
-        require(mode == "strong" || op == "get" || op == "query")
-        val response = if (op == "query" || mode != "strong") {
+        if (op == "query" && !command.string("sql").trimStart().startsWith("SELECT", true)) {
+            require(mode == "strong") { "SQL writes require strong consistency" }
+            val write = command.deepCopy<ObjectNode>().put("op", "table_write")
+            val receipt = execute(write)
+            require(receipt.string("result") == "ok") { receipt.string("result") }
+            val inserted = command.string("sql").trimStart().startsWith("INSERT", true)
+            val response = receipt.deepCopy<ObjectNode>()
+            response.set<JsonNode>("result", json.valueToTree(kotoy.sql.QueryResult(
+                listOf("ROWCOUNT"), listOf(listOf(if (inserted) 1 else 0)))))
+            return response
+        }
+        val replicaQuery = op == "query" || op == "tables"
+        require(mode == "strong" || op == "get" || replicaQuery)
+        val response = if (replicaQuery || mode != "strong") {
             readFromReplica(command, mode)
         } else {
             result(client.io().send(Message.valueOf(command.toString())))

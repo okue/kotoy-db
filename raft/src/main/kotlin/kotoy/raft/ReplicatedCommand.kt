@@ -21,6 +21,7 @@ internal sealed interface ReplicatedCommand {
     data object Barrier : ReplicatedCommand
     data class Receipt(val id: UUID) : ReplicatedCommand
     data class Commit(val id: UUID, val term: Long, val observed: MutationBatch, val writes: MutationBatch) : ReplicatedCommand
+    data class TableWrite(val id: UUID, val sql: String, val params: List<Any?>) : ReplicatedCommand
     data class Update(val id: UUID, val batch: MutationBatch) : ReplicatedCommand
     data class Get(val key: String) : ReplicatedCommand
 }
@@ -37,6 +38,15 @@ internal fun decodeCommand(content: ByteString): ReplicatedCommand {
         }.toList())
     }
     when (command.string("op")) {
+        "table_write" -> {
+            val sql = command.string("sql")
+            val params = command.path("params")
+            require(params.isArray && params.all { it.isValueNode })
+            sql.encodeToByteArray(throwOnInvalidSequence = true)
+            params.filter { it.isTextual }.forEach { it.textValue().encodeToByteArray(throwOnInvalidSequence = true) }
+            return ReplicatedCommand.TableWrite(UUID.fromString(command.string("id")), sql,
+                params.map { json.treeToValue(it, Any::class.java) })
+        }
         "range_compare" -> return ReplicatedCommand.Compare(batch("expected"), batch("updates"))
         "range_record" -> return ReplicatedCommand.Record(Mutation(command.string("key"), null).key)
         "range_page" -> {

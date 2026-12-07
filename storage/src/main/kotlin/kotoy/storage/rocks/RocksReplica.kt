@@ -1,5 +1,6 @@
 package kotoy.storage.rocks
 
+import kotoy.storage.Mutation
 import kotoy.storage.ReplicaRead
 import kotoy.storage.RequestReceipt
 import kotoy.storage.MutationBatch
@@ -179,8 +180,27 @@ class RocksReplica private constructor(
         return true
     }
 
+    private val tableNamespace = byteArrayOf(3)
+
     @Synchronized
-    override fun applyRequest(index: Long, batch: MutationBatch, requestId: UUID, result: String): RequestReceipt {
+    override fun tableRecord(key: String) =
+        db.get(handles[1], tableNamespace + encodedKey(key))?.decodeToString()
+
+    @Synchronized
+    override fun tableRecords(prefix: String) = db.recordsWithPrefix(handles[1], prefix, tableNamespace)
+
+    @Synchronized
+    override fun applyTableRequest(index: Long, record: Mutation?, requestId: UUID, result: String) =
+        persistRequest(index, requestId, result) { write ->
+            if (record != null) write.put(handles[1], tableNamespace + encodedKey(record.key),
+                requireNotNull(record.value).encodeToByteArray())
+        }
+
+    @Synchronized
+    override fun applyRequest(index: Long, batch: MutationBatch, requestId: UUID, result: String) =
+        persistRequest(index, requestId, result) { it.append(batch) }
+
+    private fun persistRequest(index: Long, requestId: UUID, result: String, update: (WriteBatch) -> Unit): RequestReceipt {
         val next = nextIndex(index)
         val original = receipt(requestId)
         if (!next) {
@@ -191,7 +211,7 @@ class RocksReplica private constructor(
             if (original == null) {
                 val bytes = result.encodeToByteArray(throwOnInvalidSequence = true)
                 val record = ByteBuffer.allocate(Long.SIZE_BYTES + bytes.size).putLong(index).put(bytes)
-                write.append(batch)
+                update(write)
                 write.put(handles[1], receiptKey(requestId), record.array())
             }
         }

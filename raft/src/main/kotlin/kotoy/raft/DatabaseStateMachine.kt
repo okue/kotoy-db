@@ -1,5 +1,6 @@
 package kotoy.raft
 
+import kotoy.sql.TableWrites
 import kotoy.sql.SqlSession
 import kotoy.storage.MutationBatch
 import org.apache.ratis.protocol.Message
@@ -86,6 +87,22 @@ internal class DatabaseStateMachine(open: () -> ReplicaSnapshots) : BaseStateMac
                 }
                 replica.applyRequest(position, if (outcome == "ok") command.writes else empty, command.id, outcome)
             }
+            is ReplicatedCommand.TableWrite -> {
+                var record: kotoy.storage.Mutation? = null
+                val outcome = replica.receipt(command.id)?.result ?: try {
+                    record = requireNotNull(TableWrites.plan(replica, command.sql, command.params)) {
+                        "Expected CREATE TABLE or INSERT into a user table"
+                    }
+                    "ok"
+                } catch (e: IllegalArgumentException) {
+                    e.message ?: "Invalid table write"
+                } catch (e: ArithmeticException) {
+                    "Numeric value out of range"
+                } catch (e: org.apache.calcite.sql.parser.SqlParseException) {
+                    "Invalid INSERT syntax"
+                }
+                replica.applyTableRequest(position, record, command.id, outcome)
+            }
             is ReplicatedCommand.Update -> replica.applyRequest(position, command.batch, command.id, "ok")
             is ReplicatedCommand.Get -> {
                 replica.apply(position, empty)
@@ -115,6 +132,7 @@ internal class DatabaseStateMachine(open: () -> ReplicaSnapshots) : BaseStateMac
                 require(index >= minIndex + 1) { "Replica behind requested position" }
                 if (index < command.path("minimum").asLong(0)) return@consistentRead mapOf("behind" to index)
                 when (command.string("op")) {
+                    "tables" -> mapOf("index" to index, "tables" to SqlSession(replica).use { it.tables() })
                     "get" -> mapOf("index" to index, "value" to replica.get(command.string("key")))
                     "query" -> {
                         val bindings = command.path("params")
@@ -124,7 +142,7 @@ internal class DatabaseStateMachine(open: () -> ReplicaSnapshots) : BaseStateMac
                         val rows = SqlSession(replica).use { it.query(sql, bindings.map { p -> json.treeToValue(p, Any::class.java) }) }
                         mapOf("index" to index, "result" to rows)
                     }
-                    else -> error("Expected get or query")
+                    else -> error("Unknown replica read operation")
                 }
             }
             CompletableFuture.completedFuture(Message.valueOf(json.writeValueAsString(result)))

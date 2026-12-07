@@ -39,8 +39,9 @@ class ClusterDB:
     def get(self, key, *, consistency="strong", member=None):
         return self._call("get", key=key, consistency=consistency, member=member)["value"]
 
-    def query(self, sql, params=(), *, consistency="strong", member=None):
-        return self._call("query", sql=sql, params=list(params), consistency=consistency, member=member)["result"]
+    def query(self, sql, params=(), *, consistency="strong", member=None, request_id=None):
+        return self._call("query", sql=sql, params=list(params), consistency=consistency, member=member,
+                          id=str(request_id or uuid4()))["result"]
 
     def put(self, key, value, *, request_id=None):
         return self._call("put", key=key, value=value, id=str(request_id or uuid4()))

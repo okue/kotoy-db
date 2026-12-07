@@ -5,7 +5,12 @@ import kotoy.storage.MutationBatch
 import kotoy.storage.DatabaseStore
 import kotoy.storage.StorageEngine
 import org.rocksdb.Checkpoint
+import org.rocksdb.ColumnFamilyDescriptor
+import org.rocksdb.ColumnFamilyOptions
+import org.rocksdb.ColumnFamilyHandle
 import org.rocksdb.Options
+import org.rocksdb.DBOptions
+import kotoy.storage.WritableTableRecords
 import org.rocksdb.RocksDB
 import org.rocksdb.WriteBatch
 import org.rocksdb.WriteOptions
@@ -16,9 +21,10 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /** All access, including autocommit operations, participates in the transaction lock. */
-class RocksStore(private val directory: Path, createIfMissing: Boolean = true) : DatabaseStore {
+class RocksStore(private val directory: Path, createIfMissing: Boolean = true) : DatabaseStore, WritableTableRecords {
     companion object : StorageEngine {
         private const val DATA_DIRECTORY = "kotoy-rocks-v1"
+        private val sqlFamily = "kotoy-sql-v1".encodeToByteArray()
         override fun open(directory: Path, createIfMissing: Boolean) = RocksStore(directory, createIfMissing)
     }
 
@@ -26,6 +32,8 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
     private var pending: TreeMap<String, Mutation>? = null
     private var pendingBytes = 0L
     private var closed = false
+    private val families = mutableListOf<ColumnFamilyHandle>()
+    private val pendingTables = TreeMap<String, Mutation>()
     private val db: RocksDB
     private val syncWrites: WriteOptions
 
@@ -40,10 +48,46 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
         }
         val create = createIfMissing && Files.notExists(path)
         require(create || Files.isRegularFile(path.resolve("CURRENT"))) { "Expected an existing database" }
-        db = Options().use { options ->
-            RocksDB.open(options.setCreateIfMissing(create), path.toString())
+        db = DBOptions().use { options ->
+            ColumnFamilyOptions().use { family ->
+                val names = if (create) listOf(RocksDB.DEFAULT_COLUMN_FAMILY) else
+                    Options().use { RocksDB.listColumnFamilies(it, path.toString()) }
+                require(names.all { it.contentEquals(RocksDB.DEFAULT_COLUMN_FAMILY) || it.contentEquals(sqlFamily) }) {
+                    "Unexpected database column family"
+                }
+                val descriptors = names.sortedBy { it.contentEquals(sqlFamily) }.map { ColumnFamilyDescriptor(it, family) }
+                RocksDB.open(options.setCreateIfMissing(create),
+                    path.toString(), descriptors, families)
+            }
         }
         syncWrites = WriteOptions().setSync(true)
+    }
+
+    override fun tableRecord(key: String) = lock.withLock {
+        check(!closed)
+        pendingTables[key]?.value ?: families.getOrNull(1)?.let { db.get(it, encodedKey(key))?.decodeToString() }
+    }
+
+    override fun tableRecords(prefix: String) = lock.withLock {
+        check(!closed)
+        val result = families.getOrNull(1)?.let { db.recordsWithPrefix(it, prefix) }.orEmpty().toSortedMap()
+        for ((key, mutation) in pendingTables.tailMap(prefix)) {
+            if (!key.startsWith(prefix)) break
+            result[key] = requireNotNull(mutation.value)
+        }
+        result
+    }
+
+    override fun insertTableRecord(record: Mutation) = lock.withLock {
+        requireNotNull(record.value)
+        require(tableRecord(record.key) == null) { "Table or primary key already exists" }
+        if (pending == null) {
+            persist(MutationBatch(emptyList()), listOf(record))
+        } else {
+            require(pendingBytes + record.size <= MutationBatch.MAX_BYTES) { "Transaction exceeds 64 MiB" }
+            pendingTables[record.key] = record
+            pendingBytes += record.size
+        }
     }
 
     override fun get(key: String): String? = lock.withLock {
@@ -164,23 +208,29 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
     override fun commit() {
         val writes = ownedWrites()
         try {
-            if (writes.isEmpty()) return
-            persist(MutationBatch(writes.values))
+            if (writes.isEmpty() && pendingTables.isEmpty()) return
+            persist(MutationBatch(writes.values), pendingTables.values)
         } finally {
             pending = null
+            pendingTables.clear()
             lock.unlock()
         }
     }
 
-    private fun persist(updates: MutationBatch) {
+    private fun persist(updates: MutationBatch, tables: Collection<Mutation> = emptyList()) {
         WriteBatch().use { batch ->
             batch.append(updates)
+            if (tables.isNotEmpty() && families.size == 1) {
+                ColumnFamilyOptions().use { families.add(db.createColumnFamily(ColumnFamilyDescriptor(sqlFamily, it))) }
+            }
+            for ((key, value) in tables) batch.put(families[1], encodedKey(key), requireNotNull(value).encodeToByteArray())
             db.write(syncWrites, batch)
         }
     }
 
     override fun rollback() {
         ownedWrites()
+        pendingTables.clear()
         pending = null
         lock.unlock()
     }
@@ -205,6 +255,7 @@ class RocksStore(private val directory: Path, createIfMissing: Boolean = true) :
         if (!closed) {
             if (pending != null) rollback()
             closed = true
+            families.forEach { it.close() }
             db.close()
             syncWrites.close()
         }

@@ -109,6 +109,11 @@ private fun runAdmin(operation: String, group: RaftGroup, member: Int) {
 }
 
 fun main(args: Array<String>) {
+    if (args.firstOrNull() == "--console") {
+        require(args.size == 7) { "kotoy-raft --console DIRECTORY GROUP_UUID HTTP_PORT PORT1 PORT2 PORT3" }
+        runConsole(Path.of(args[1]), UUID.fromString(args[2]), args[3].toInt(), args.drop(4).map(String::toInt))
+        return
+    }
     if (args.firstOrNull() == "--ranges") {
         require(args.size == 2) { "kotoy-raft --ranges TOPOLOGY.json" }
         kotoy.raft.range.rangeSession(Path.of(args[1]))

@@ -49,6 +49,19 @@ class ClusterTest(unittest.TestCase):
                     start(member)
                 first = leader()
                 with ClusterDB(group, ports, member=first) as db:
+                    create = "CREATE TABLE tasks (id BIGINT PRIMARY KEY, title VARCHAR)"
+                    request = uuid4()
+                    db.query(create, request_id=request)
+                    db.query(create, request_id=request)
+                    with self.assertRaisesRegex(KotoyError, "already exists"):
+                        db.query(create)
+                    insert = "INSERT INTO tasks VALUES (?, ?)"
+                    db.query(insert, [1, "pending"])
+                    with self.assertRaisesRegex(KotoyError, "Duplicate"):
+                        db.query(insert, [1, "again"])
+                    for member in nodes:
+                        self.assertEqual(db.query("SELECT title FROM tasks", member=member,
+                            consistency="session")["rows"], [["pending"]])
                     done = uuid4()
                     with db.transaction(request_id=done) as tx:
                         tx.put("key", "確定")
@@ -75,6 +88,7 @@ class ClusterTest(unittest.TestCase):
                     self.assertEqual(db.receipt(aborted)["result"], "term_changed")
                     self.assertEqual(db.receipt(done)["result"], "ok")
                     start(first)
+                    self.assertEqual(db.query("SELECT id FROM tasks", member=leader())["rows"], [[1]])
                     self.assertEqual(db.query("select k from kv order by k", member=leader())["rows"],
                                      [["key"], ["other"]])
             finally:
