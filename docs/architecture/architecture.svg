@@ -1,77 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="990" height="565" viewBox="0 0 990 565" role="img" aria-labelledby="title description">
-  <title id="title">kotoy-db の接続とデータ配置</title>
-  <desc id="description">単一ノードは Kotlin または Python からセッションを通して RocksDB に接続する。ClusterDB は1つの Raft グループに複製する。RangeDB はカタログに従って範囲を複数グループに配置し、各グループが複製を行う。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="346" viewBox="0 0 800 346" role="img" aria-labelledby="title description">
+  <title id="title">RangeDB の接続とキー範囲の配置</title>
+  <desc id="description">Python の RangeDB は標準入出力でゲートウェイに接続する。ゲートウェイはグループ A のカタログを参照し、account/m 未満のキーを A、それ以降を B に振り分ける。各グループの3メンバーはそれぞれの RocksDB に確定ログを適用する。</desc>
   <defs>
-    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7 Z" fill="#476071"/></marker>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#466071"/></marker>
     <style>
-      text { font-family: system-ui, sans-serif; fill: #193343; }
-      .heading { font-size: 22px; font-weight: 700; }
-      .label { font-size: 17px; font-weight: 600; }
-      .detail { font-size: 14px; }
-      .line { fill: none; stroke: #476071; stroke-width: 2; marker-end: url(#arrow); }
+      text { font-family: system-ui, sans-serif; fill: #183845; text-anchor: middle; font-size: 16px }
+      .name { font-size: 20px; font-weight: 650 }
+      .edge { fill: none; stroke: #466071; stroke-width: 2; marker-end: url(#arrow) }
     </style>
   </defs>
-  <rect width="990" height="565" rx="12" fill="#f7f9fa"/>
-  <text x="170" y="44" text-anchor="middle" class="heading">単一ノード</text>
-  <rect x="20" y="75" width="300" height="68" rx="9" fill="#e3eff8" stroke="#93a9af"/>
-  <text x="170" y="103" text-anchor="middle" class="label">KotoyClient  /  KotoyDB</text>
-  <text x="170" y="126" text-anchor="middle" class="detail">Kotlin JVM  /  Python</text>
-  <path class="line" d="M170 143 V195"/>
-  <rect x="32" y="150" width="276" height="24" fill="#f7f9fa"/>
-  <text x="170" y="168" text-anchor="middle" class="detail">TCP（Python は標準入出力も可）</text>
-  <rect x="20" y="200" width="300" height="68" rx="9" fill="#e2f2eb" stroke="#93a9af"/>
-  <text x="170" y="228" text-anchor="middle" class="label">DatabaseSession</text>
-  <text x="170" y="251" text-anchor="middle" class="detail">KVS 操作・SQL・取引</text>
-  <text x="495" y="44" text-anchor="middle" class="heading">単一 Raft グループ</text>
-  <rect x="345" y="75" width="300" height="68" rx="9" fill="#e3eff8" stroke="#93a9af"/>
-  <text x="495" y="103" text-anchor="middle" class="label">ClusterDB</text>
-  <text x="495" y="126" text-anchor="middle" class="detail">Python</text>
-  <path class="line" d="M495 143 V195"/>
-  <rect x="357" y="150" width="276" height="24" fill="#f7f9fa"/>
-  <text x="495" y="168" text-anchor="middle" class="detail">標準入出力</text>
-  <rect x="345" y="200" width="300" height="68" rx="9" fill="#e2f2eb" stroke="#93a9af"/>
-  <text x="495" y="228" text-anchor="middle" class="label">kotoy-raft  --session</text>
-  <text x="495" y="251" text-anchor="middle" class="detail">接続先・読み取り位置を管理</text>
-  <text x="820" y="44" text-anchor="middle" class="heading">複数 Raft グループ</text>
-  <rect x="670" y="75" width="300" height="68" rx="9" fill="#e3eff8" stroke="#93a9af"/>
-  <text x="820" y="103" text-anchor="middle" class="label">RangeDB</text>
-  <text x="820" y="126" text-anchor="middle" class="detail">Python</text>
-  <path class="line" d="M820 143 V195"/>
-  <rect x="682" y="150" width="276" height="24" fill="#f7f9fa"/>
-  <text x="820" y="168" text-anchor="middle" class="detail">標準入出力</text>
-  <rect x="670" y="200" width="300" height="68" rx="9" fill="#e2f2eb" stroke="#93a9af"/>
-  <text x="820" y="228" text-anchor="middle" class="label">kotoy-raft  --ranges</text>
-  <text x="820" y="251" text-anchor="middle" class="detail">カタログに従ってキーを振り分け</text>
-  <path class="line" d="M170 268 V342"/>
-  <rect x="20" y="348" width="300" height="68" rx="9" fill="#e2f2eb" stroke="#93a9af"/>
-  <text x="170" y="376" text-anchor="middle" class="label">RocksStore</text>
-  <text x="170" y="399" text-anchor="middle" class="detail">キー検索・順序付き走査・更新</text>
-  <path class="line" d="M170 416 V466"/>
-  <rect x="20" y="472" width="300" height="68" rx="9" fill="#fff0d8" stroke="#93a9af"/>
-  <text x="170" y="500" text-anchor="middle" class="label">RocksDB</text>
-  <text x="170" y="523" text-anchor="middle" class="detail">データと同期 WAL をローカルに保存</text>
-  <path class="line" d="M495 268 V342"/>
-  <rect x="345" y="348" width="300" height="68" rx="9" fill="#e2f2eb" stroke="#93a9af"/>
-  <text x="495" y="376" text-anchor="middle" class="label">Raft グループ</text>
-  <text x="495" y="399" text-anchor="middle" class="detail">同じキー空間を3メンバーで複製</text>
-  <path class="line" d="M495 416 V466"/>
-  <rect x="345" y="472" width="300" height="68" rx="9" fill="#fff0d8" stroke="#93a9af"/>
-  <text x="495" y="500" text-anchor="middle" class="label">RocksDB × 3</text>
-  <text x="495" y="523" text-anchor="middle" class="detail">各メンバーが確定ログを適用</text>
-  <path class="line" d="M820 268 V308 H745 V342"/>
-  <path class="line" d="M820 308 H895 V342"/>
-  <rect x="670" y="348" width="145" height="68" rx="9" fill="#e2f2eb" stroke="#93a9af"/>
-  <text x="742" y="376" text-anchor="middle" class="label">グループ A</text>
-  <text x="742" y="399" text-anchor="middle" class="detail">例　キー &lt; m</text>
-  <rect x="825" y="348" width="145" height="68" rx="9" fill="#e2f2eb" stroke="#93a9af"/>
-  <text x="897" y="376" text-anchor="middle" class="label">グループ B</text>
-  <text x="897" y="399" text-anchor="middle" class="detail">例　キー ≥ m</text>
-  <path class="line" d="M745 416 V466"/>
-  <path class="line" d="M895 416 V466"/>
-  <rect x="670" y="472" width="145" height="68" rx="9" fill="#fff0d8" stroke="#93a9af"/>
-  <text x="742" y="500" text-anchor="middle" class="label">RocksDB × 3</text>
-  <text x="742" y="523" text-anchor="middle" class="detail">A の範囲を複製</text>
-  <rect x="825" y="472" width="145" height="68" rx="9" fill="#fff0d8" stroke="#93a9af"/>
-  <text x="897" y="500" text-anchor="middle" class="label">RocksDB × 3</text>
-  <text x="897" y="523" text-anchor="middle" class="detail">B の範囲を複製</text>
+  <rect width="800" height="346" fill="#f8faf9" rx="12"/>
+  <rect x="24" y="24" width="236" height="86" rx="10" fill="#e4eff7" stroke="#99adb8"/>
+  <text x="142" y="61" class="name">RangeDB</text>
+  <text x="142" y="88">Python クライアント</text>
+  <path class="edge" d="M260 76 H405"/>
+  <text x="333" y="62">標準入出力</text>
+  <rect x="410" y="24" width="366" height="86" rx="10" fill="#e2f1eb" stroke="#94aaa1"/>
+  <text x="593" y="61" class="name">kotoy-raft --ranges</text>
+  <text x="593" y="88">カタログから担当グループを選択</text>
+  <path class="edge" d="M593 111 V133 H203 V188"/>
+  <path class="edge" d="M593 133 V188"/>
+  <text x="294" y="170">キー &lt; account/m</text>
+  <text x="685" y="170">キー ≥ account/m</text>
+  <g transform="translate(24 194)">
+    <rect width="358" height="132" rx="10" fill="#e2f1eb" stroke="#94aaa1"/>
+    <text x="179" y="34" class="name">Raft グループ A</text>
+    <text x="179" y="61">担当データ・配置カタログ・取引の決定</text>
+    <rect x="16" y="77" width="326" height="39" rx="6" fill="#fff2da"/>
+    <text x="179" y="103">3 メンバーに各 1 つの RocksDB</text>
+  </g>
+  <g transform="translate(418 194)">
+    <rect width="358" height="132" rx="10" fill="#e2f1eb" stroke="#94aaa1"/>
+    <text x="179" y="34" class="name">Raft グループ B</text>
+    <text x="179" y="61">担当データ</text>
+    <rect x="16" y="77" width="326" height="39" rx="6" fill="#fff2da"/>
+    <text x="179" y="103">3 メンバーに各 1 つの RocksDB</text>
+  </g>
 </svg>

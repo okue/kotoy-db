@@ -4,19 +4,7 @@
 
 固定3メンバーでは2票が過半数になる。選挙で選ばれたリーダーが、同じ任期の更新をログに追加し、過半数に複製して確定させる。Ratis が選挙・ログ複製・確定順序を担当し、kotoy のステートマシンが確定ログを RocksDB に適用する。リーダーの交代で任期は変わる。異なるグループの任期やログ位置は互いに比較できない。
 
-```mermaid
-sequenceDiagram
-    participant C as ClusterDB
-    participant L as リーダー
-    participant F as フォロワーの1台
-    participant S as リーダーの RocksDB
-    C->>L: put（要求 UUID、キー、値）
-    L->>F: ログエントリを複製
-    F-->>L: ログを受領
-    Note over L,F: 現任期のエントリが過半数に到達し確定
-    L->>S: 行・要求の結果・適用位置を同期バッチで保存
-    L-->>C: 初回適用位置と結果
-```
+![リーダーが過半数への複製を確認し、ローカル適用後にクライアントへ応答する流れ](raft-commit.svg)
 
 図は成功に必要な経路を示す。3台目の適用は遅れてよい。フォロワーは確定を知ってから自分の RocksDB に同じ命令を適用する。成功直後のフォロワーが返せる値は、クライアントが要求する読み取りモードで変わる。[ノードの構成](../../raft/src/main/kotlin/kotoy/raft/RaftNode.kt) · [ログ適用と応答生成](../../raft/src/main/kotlin/kotoy/raft/DatabaseStateMachine.kt)
 
@@ -50,7 +38,7 @@ KVS・SQL の自動コミットと明示的な取引は、キーごとの最終�
 
 `ReplicatedStateMachine.apply(index, batch)` は、呼び出し元が確定済みと判断した1グループのログを適用する。初期位置は 0。次の位置だけを受理し、飛び番はエラー、適用済み位置は変更を加えず false を返す。空バッチでも位置は進む。同じ位置には同じ確定ログが対応することを呼び出し元が保証する。
 
-`RocksReplica.open` は専用ディレクトリを開く。ユーザーデータは既定の column family、適用位置は `kotoy-replication-v1` column family に8バイトのビッグエンディアン整数で保存する。同期 WAL を使う1回の WriteBatch で両方を確定する。既存の単一ノード DB のディレクトリ形式は従来どおり。分散ノードは確定したログをこのレプリカへ適用する。通常の kotoy CLI と Python の TCP セッションは単一ノードに接続する。
+`RocksReplica.open` は専用ディレクトリを開く。KV API のキーと値は既定の column family、適用位置は `kotoy-replication-v1` column family に8バイトのビッグエンディアン整数で保存する。同期 WAL を使う1回の WriteBatch で両方を確定する。単一グループの SQL テーブル定義と行の配置は[ストレージ設計](storage.md#sql-テーブルと-column-family)を参照。分散ノードは確定したログをこのレプリカへ適用する。通常の kotoy CLI と Python の TCP セッションは単一ノードに接続する。
 
 ### 応答喪失後の再送
 

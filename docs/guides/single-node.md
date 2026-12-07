@@ -33,6 +33,20 @@ with KotoyDB("./db") as db:
     )["rows"]
 ```
 
+## SQL テーブルを定義する
+
+次の SQL を1文ずつ実行します。Python と Kotlin のクライアントでは各文を `query` に渡せます。
+
+```sql
+CREATE TABLE tasks (id BIGINT PRIMARY KEY, title VARCHAR, priority INTEGER)
+INSERT INTO tasks (id, title, priority) VALUES (1, 'レビュー', 2)
+SELECT title FROM tasks WHERE priority = 2
+```
+
+列の型は `VARCHAR`、`INTEGER`、`BIGINT` です。1列に `PRIMARY KEY` を指定します。重複キーはエラーになり、主キー以外の省略列は NULL になります。定義と行は同じ RocksDB に永続化され、単一ノードでは KV の変更と同じトランザクションで commit・rollback できます。KV API で操作するキー空間は組み込みテーブル `KV` に対応します。
+
+ユーザーテーブルの書き込みは単一行の INSERT に対応します。ALTER、DROP、セカンダリインデックスとユーザーテーブルの UPDATE・DELETE は未対応です。
+
 ## 複数クライアントで共有する
 
 DB のあるマシンでサーバーを起動します。ポート `0` を指定すると OS が空きポートを選び、起動時に実際のポート番号を JSON で表示します。

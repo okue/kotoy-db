@@ -1,0 +1,41 @@
+[project]
+site_name = "kotoy-db"
+site_description = "kotoy-db の利用ガイドと内部設計"
+docs_dir = "build/docs-input"
+site_dir = "build/docs"
+dev_addr = "127.0.0.1:50088"
+nav = [
+  { "はじめに" = "README.md" },
+  { "利用ガイド" = [
+    { "最初のテーブルを作る" = "guides/README.md" },
+    { "単一ノードと Python" = "guides/single-node.md" },
+    { "Kotlin クライアント" = "guides/kotlin-client.md" },
+    { "コンソールと単一 Raft グループ" = "guides/cluster.md" },
+    { "複数グループと範囲分割" = "guides/ranges.md" },
+  ] },
+  { "アーキテクチャ" = [
+    { "全体像と構成図" = "architecture/overview.md" },
+    { "ストレージと保存形式" = "architecture/storage.md" },
+    { "SQL の読み取り経路" = "architecture/reads.md" },
+    { "Raft と冗長性" = "architecture/raft.md" },
+    { "トランザクション" = "architecture/transactions.md" },
+    { "範囲分割と分散取引" = "architecture/range-transactions.md" },
+  ] },
+  { "性能とロードマップ" = [
+    { "単一ノードの測定結果" = "performance/single-node.md" },
+    { "分散構成の測定結果" = "performance/distributed.md" },
+    { "ロードマップ" = "roadmap.md" },
+  ] },
+]
+
+[project.theme]
+language = "ja"
+font = false
+features = ["navigation.sections", "navigation.expand", "navigation.path", "navigation.footer", "search.highlight", "content.code.copy"]
+
+[project.theme.palette]
+primary = "teal"
+
+[project.markdown_extensions.toc]
+permalink = true
+slugify = { object = "pymdownx.slugs.slugify", kwds = { case = "lower" } }
