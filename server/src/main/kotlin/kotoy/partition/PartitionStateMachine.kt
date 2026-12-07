@@ -1,0 +1,173 @@
+package kotoy.partition
+
+import kotoy.storage.MutationBatch
+import kotoy.topology.json
+import kotoy.topology.string
+import org.apache.ratis.protocol.Message
+import org.apache.ratis.protocol.RaftClientRequest
+import org.apache.ratis.statemachine.TransactionContext
+import org.apache.ratis.statemachine.impl.BaseStateMachine
+import org.apache.ratis.util.LifeCycle.State
+import com.fasterxml.jackson.databind.JsonNode
+import java.io.IOException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/** Answers waiting document reads when they expire. One daemon thread serves every group in the process. */
+private val waitTimer = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("document-waits").factory())
+
+internal class PartitionStateMachine(open: () -> ReplicaSnapshots) : BaseStateMachine() {
+    private val snapshots = lazy(open)
+    private val empty = MutationBatch(emptyList())
+    private val replica get() = snapshots.value.replica
+    private val documents get() = DocumentPartition(replica)
+
+    /** A document read parked until the partition changes (long poll), so remote callers need not poll. */
+    private class Waiter(val command: JsonNode, val minIndex: Long, val future: CompletableFuture<Message>)
+    private val waiters = ArrayList<Waiter>()
+
+    /** The document LSN and the globally applied LSN, read under the same lock as log application. */
+    @Synchronized
+    fun documentStatus(): Pair<Long, Long> = documents.let { it.lsn to it.global }
+
+    override fun getStateMachineStorage() = snapshots.value.storage
+
+    override fun initialize(server: org.apache.ratis.server.RaftServer, id: org.apache.ratis.protocol.RaftGroupId,
+        storage: org.apache.ratis.server.storage.RaftStorage) {
+        super.initialize(server, id, storage)
+        stateMachineStorage.init(storage)
+        resumeFromSnapshot()
+    }
+
+    @Synchronized
+    override fun reinitialize() {
+        resumeFromSnapshot()
+        wake()
+    }
+
+    private fun resumeFromSnapshot() {
+        lifeCycle.transition(State.STARTING)
+        snapshots.value.restore(groupId.uuid)?.let(::setLastAppliedTermIndex)
+        lifeCycle.transition(State.RUNNING)
+    }
+
+    @Synchronized
+    override fun pause() {
+        lifeCycle.transition(State.PAUSING)
+        lifeCycle.transition(State.PAUSED)
+    }
+
+    @Synchronized
+    override fun takeSnapshot(): Long {
+        val point = lastAppliedTermIndex
+        if (point.index < 0 || replica.lastApplied != point.index + 1) return -1
+        return snapshots.value.save(groupId.uuid, point)
+    }
+
+    override fun startTransaction(request: RaftClientRequest): TransactionContext {
+        try {
+            decodeCommand(request.message.content)
+        } catch (failure: Exception) {
+            throw IOException("Invalid command: ${failure.message}", failure)
+        }
+        return super.startTransaction(request)
+    }
+
+    @Synchronized
+    override fun applyTransaction(trx: TransactionContext): CompletableFuture<Message> {
+        val entry = trx.logEntry
+        val position = entry.index + 1
+        val result = when (val command = decodeCommand(entry.stateMachineLogEntry.logData)) {
+            ReplicatedCommand.Barrier -> {
+                replica.apply(position, empty)
+                mapOf("term" to entry.term, "index" to position)
+            }
+            is ReplicatedCommand.DocWrite -> documents.write(position, command)
+            is ReplicatedCommand.DocReplicate -> documents.replicate(position, command)
+            is ReplicatedCommand.DocAck -> documents.ack(position, command)
+            is ReplicatedCommand.DocRead -> documents.read(position, command)
+        }
+        updateLastAppliedTermIndex(entry.term, entry.index)
+        wake()
+        return CompletableFuture.completedFuture(Message.valueOf(json.writeValueAsString(result)))
+    }
+
+    /** Answers the parked reads that now have something new to return. */
+    private fun wake() {
+        if (waiters.isEmpty()) return
+        val ready = waiters.filter { documents.ready(it.command) }
+        waiters.removeAll(ready)
+        ready.forEach(::answer)
+    }
+
+    private fun answer(waiter: Waiter) {
+        try {
+            waiter.future.complete(Message.valueOf(json.writeValueAsString(staleRead(waiter.command, waiter.minIndex))))
+        } catch (failure: Exception) {
+            waiter.future.completeExceptionally(IOException(failure.message, failure))
+        }
+    }
+
+    @Synchronized
+    private fun expire(waiter: Waiter) {
+        if (waiters.remove(waiter)) answer(waiter)
+    }
+
+    @Synchronized
+    override fun notifyTermIndexUpdated(term: Long, index: Long) {
+        // Ratis counts configuration and metadata entries from zero. The replica starts at one.
+        replica.apply(index + 1, empty)
+        super.notifyTermIndexUpdated(term, index)
+    }
+
+    override fun query(request: Message): CompletableFuture<Message> =
+        CompletableFuture.failedFuture(IOException("Linearizable reads go through the log as doc_read"))
+
+    /**
+     * `doc_feed` and `doc_status` may carry `wait_ms` (at most 1000, below the member read timeout of GroupClient): if the partition has nothing new for
+     * the caller yet, the answer waits until a later apply has, or until the time is up.
+     */
+    @Synchronized
+    override fun queryStale(request: Message, minIndex: Long): CompletableFuture<Message> {
+        return try {
+            val command = json.readTree(request.content.newInput())
+            val wait = command.path("wait_ms").asLong(0).coerceIn(0, 1_000)
+            if (wait > 0 && command.string("op") in setOf("doc_feed", "doc_status") && !documents.ready(command)) {
+                val waiter = Waiter(command, minIndex, CompletableFuture())
+                waiters += waiter
+                waitTimer.schedule({ expire(waiter) }, wait, TimeUnit.MILLISECONDS)
+                return waiter.future
+            }
+            CompletableFuture.completedFuture(Message.valueOf(json.writeValueAsString(staleRead(command, minIndex))))
+        } catch (failure: Exception) {
+            CompletableFuture.failedFuture(IOException(failure.message, failure))
+        }
+    }
+
+    private fun staleRead(command: JsonNode, minIndex: Long): Map<String, Any?> = replica.consistentRead {
+        require(replica.lastApplied >= minIndex + 1) { "Replica behind requested position" }
+        val reply = documents.staleRead(command)
+        if (command.path("raft").asBoolean()) reply + ("raft" to raftStatus()) else reply
+    }
+
+    /**
+     * This member's view of its group, for the console. Log positions are counted like the replica's
+     * applied position (Ratis index + 1), so `commit` and `applied` can be compared directly.
+     */
+    private fun raftStatus(): Map<String, Any?> {
+        val division = server.get().getDivision(groupId)
+        val info = division.info
+        return mapOf("role" to info.currentRole.name.lowercase(), "term" to info.currentTerm,
+            "leader" to info.leaderId?.toString(), "last" to division.raftLog.nextIndex,
+            "commit" to division.raftLog.lastCommittedIndex + 1)
+    }
+
+    @Synchronized
+    override fun close() {
+        waiters.forEach { it.future.completeExceptionally(IOException("State machine closed")) }
+        waiters.clear()
+        lifeCycle.checkStateAndClose<IOException> { if (snapshots.isInitialized()) snapshots.value.close() }
+        super.close()
+    }
+}

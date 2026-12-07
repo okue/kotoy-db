@@ -1,39 +1,82 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="346" viewBox="0 0 800 346" role="img" aria-labelledby="title description">
-  <title id="title">RangeDB の接続とキー範囲の配置</title>
-  <desc id="description">Python の RangeDB は標準入出力でゲートウェイに接続する。ゲートウェイはグループ A のカタログを参照し、account/m 未満のキーを A、それ以降を B に振り分ける。各グループの3メンバーはそれぞれの RocksDB に確定ログを適用する。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="520" viewBox="0 0 960 520" role="img" aria-labelledby="title description">
+  <title id="title">kotoy-db の3つの構成</title>
+  <desc id="description">クライアントは kotoy gateway（ゲートウェイ）を通して読み書きする。ゲートウェイはパーティションキーで物理パーティションを選び、書き込みを書き込みリージョンの Raft グループへ送る。standalone は1リージョン・1メンバーで、1台で確定する。single region は1リージョン・3メンバーで、過半数の2台で確定する。multi region では書き込みリージョン tokyo で確定し、他リージョン osaka の同じパーティションへ change feed で非同期に複製し、osaka は ack を返す。どの構成でも各メンバーは同じコードで命令を適用する。</desc>
   <defs>
     <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#466071"/></marker>
     <style>
       text { font-family: system-ui, sans-serif; fill: #183845; text-anchor: middle; font-size: 16px }
-      .name { font-size: 20px; font-weight: 650 }
+      .name { font-size: 19px; font-weight: 650 }
+      .bold { font-weight: 650 }
+      .sub { font-size: 13px }
+      .small { font-size: 12px }
       .edge { fill: none; stroke: #466071; stroke-width: 2; marker-end: url(#arrow) }
     </style>
   </defs>
-  <rect width="800" height="346" fill="#f8faf9" rx="12"/>
-  <rect x="24" y="24" width="236" height="86" rx="10" fill="#e4eff7" stroke="#99adb8"/>
-  <text x="142" y="61" class="name">RangeDB</text>
-  <text x="142" y="88">Python クライアント</text>
-  <path class="edge" d="M260 76 H405"/>
-  <text x="333" y="62">標準入出力</text>
-  <rect x="410" y="24" width="366" height="86" rx="10" fill="#e2f1eb" stroke="#94aaa1"/>
-  <text x="593" y="61" class="name">kotoy-raft --ranges</text>
-  <text x="593" y="88">カタログから担当グループを選択</text>
-  <path class="edge" d="M593 111 V133 H203 V188"/>
-  <path class="edge" d="M593 133 V188"/>
-  <text x="294" y="170">キー &lt; account/m</text>
-  <text x="685" y="170">キー ≥ account/m</text>
-  <g transform="translate(24 194)">
-    <rect width="358" height="132" rx="10" fill="#e2f1eb" stroke="#94aaa1"/>
-    <text x="179" y="34" class="name">Raft グループ A</text>
-    <text x="179" y="61">担当データ・配置カタログ・取引の決定</text>
-    <rect x="16" y="77" width="326" height="39" rx="6" fill="#fff2da"/>
-    <text x="179" y="103">3 メンバーに各 1 つの RocksDB</text>
-  </g>
-  <g transform="translate(418 194)">
-    <rect width="358" height="132" rx="10" fill="#e2f1eb" stroke="#94aaa1"/>
-    <text x="179" y="34" class="name">Raft グループ B</text>
-    <text x="179" y="61">担当データ</text>
-    <rect x="16" y="77" width="326" height="39" rx="6" fill="#fff2da"/>
-    <text x="179" y="103">3 メンバーに各 1 つの RocksDB</text>
-  </g>
+  <rect width="960" height="520" fill="#f8faf9" rx="12"/>
+
+  <rect x="20" y="20" width="920" height="72" rx="10" fill="#e4eff7" stroke="#99adb8"/>
+  <text x="480" y="48" class="bold">Python Client ・ Web コンソール → kotoy gateway（ゲートウェイ）</text>
+  <text x="480" y="74" class="sub">パーティションキーで物理パーティションを選び、書き込みは書き込みリージョンへ、読み取りは整合性レベルに応じた相手へ送る</text>
+  <path class="edge" d="M130 92 V126"/>
+  <path class="edge" d="M380 92 V126"/>
+  <path class="edge" d="M730 92 V126"/>
+
+  <rect x="20" y="130" width="220" height="330" rx="10" fill="#eef3f6" stroke="#c5d2d9"/>
+  <text x="130" y="160" class="name">standalone</text>
+  <text x="130" y="182" class="sub">1リージョン × 1メンバー</text>
+  <rect x="34" y="200" width="192" height="190" rx="8" fill="#e2f1eb" stroke="#94aaa1"/>
+  <text x="130" y="224" class="bold">local</text>
+  <rect x="50" y="240" width="160" height="60" rx="6" fill="#fff2da" stroke="#d6c39e"/>
+  <text x="130" y="264">p0</text>
+  <text x="130" y="286" class="sub">Raft [n1]</text>
+  <text x="130" y="420" class="sub">1台で確定（過半数 1/1）</text>
+  <text x="130" y="442" class="sub">停止中は読み書きできない</text>
+
+  <rect x="260" y="130" width="240" height="330" rx="10" fill="#eef3f6" stroke="#c5d2d9"/>
+  <text x="380" y="160" class="name">single region</text>
+  <text x="380" y="182" class="sub">1リージョン × 3メンバー</text>
+  <rect x="274" y="200" width="212" height="190" rx="8" fill="#e2f1eb" stroke="#94aaa1"/>
+  <text x="380" y="224" class="bold">tokyo</text>
+  <rect x="292" y="240" width="176" height="60" rx="6" fill="#fff2da" stroke="#d6c39e"/>
+  <text x="380" y="264">p0</text>
+  <text x="380" y="286" class="sub">Raft [n1 n2 n3]</text>
+  <rect x="292" y="312" width="176" height="60" rx="6" fill="#fff2da" stroke="#d6c39e"/>
+  <text x="380" y="336">p1</text>
+  <text x="380" y="358" class="sub">Raft [n1 n2 n3]</text>
+  <text x="380" y="420" class="sub">2台で確定（過半数 2/3）</text>
+  <text x="380" y="442" class="sub">1台の停止に耐える</text>
+
+  <rect x="520" y="130" width="420" height="330" rx="10" fill="#eef3f6" stroke="#c5d2d9"/>
+  <text x="730" y="160" class="name">multi region</text>
+  <text x="730" y="182" class="sub">N リージョン × 3メンバー</text>
+  <rect x="534" y="200" width="172" height="190" rx="8" fill="#e2f1eb" stroke="#94aaa1"/>
+  <text x="620" y="222" class="bold">tokyo</text>
+  <text x="620" y="240" class="small">書き込みリージョン</text>
+  <rect x="546" y="252" width="148" height="58" rx="6" fill="#fff2da" stroke="#d6c39e"/>
+  <text x="620" y="276">p0</text>
+  <text x="620" y="297" class="sub">Raft [n1 n2 n3]</text>
+  <rect x="546" y="322" width="148" height="58" rx="6" fill="#fff2da" stroke="#d6c39e"/>
+  <text x="620" y="346">p1</text>
+  <text x="620" y="367" class="sub">Raft [n1 n2 n3]</text>
+  <rect x="754" y="200" width="172" height="190" rx="8" fill="#e2f1eb" stroke="#94aaa1"/>
+  <text x="840" y="222" class="bold">osaka</text>
+  <text x="840" y="240" class="small">他リージョン</text>
+  <rect x="766" y="252" width="148" height="58" rx="6" fill="#fff2da" stroke="#d6c39e"/>
+  <text x="840" y="276">p0</text>
+  <text x="840" y="297" class="sub">Raft [n1 n2 n3]</text>
+  <rect x="766" y="322" width="148" height="58" rx="6" fill="#fff2da" stroke="#d6c39e"/>
+  <text x="840" y="346">p1</text>
+  <text x="840" y="367" class="sub">Raft [n1 n2 n3]</text>
+  <path class="edge" d="M694 270 H762"/>
+  <text x="730" y="264" class="small">feed</text>
+  <path class="edge" d="M766 292 H698"/>
+  <text x="730" y="306" class="small">ack</text>
+  <path class="edge" d="M694 340 H762"/>
+  <text x="730" y="334" class="small">feed</text>
+  <path class="edge" d="M766 362 H698"/>
+  <text x="730" y="376" class="small">ack</text>
+  <text x="730" y="420" class="sub">書き込みリージョンの過半数で確定し、</text>
+  <text x="730" y="442" class="sub">他リージョンへ change feed で非同期に複製する</text>
+
+  <text x="480" y="496" class="sub">どの構成も同じコード：各メンバーは PartitionStateMachine → DocumentPartition → RocksReplica（RocksDB）の順に命令を適用する</text>
 </svg>

@@ -1,0 +1,99 @@
+# Python API
+
+`python/kotoydb` は標準ライブラリだけで動きます。`PYTHONPATH=python` で読み込みます。使い方は [Python から読み書きする](../guides/python.md)にあります。
+
+```python
+from kotoydb import Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
+```
+
+## Client
+
+`Client(topology, region, *, member=1, executable=None)`
+
+1つのリージョンの1セッション。`with` で入ると `kotoy gateway` を子プロセスとして起動し、抜けると止めます。要求はロックで1件ずつ送ります。
+
+| メンバー | 内容 |
+| --- | --- |
+| `container(name)` | `Container` を返す |
+| `session_token` | セッショントークン `{"0": 42, ...}`。代入すると、今のトークンと大きい方にそろえる |
+| `clear_session()` | セッショントークンを空にする |
+| `status()` | 物理パーティションごとに `{リージョン: 状態}` のリスト。[状態を確認する](../guides/python.md#状態を確認する) |
+| `wait_ready(timeout=60)` | 全リージョンの全グループにリーダーが立つまで待つ |
+| `region` | このセッションのリージョン |
+
+`member` は、ゲートウェイが最初に問い合わせるメンバーです。`executable` は `kotoy` コマンドの場所で、省くと環境変数 `KOTOY_BIN`、`PATH` 上の `kotoy`、`server/build/install/kotoy/bin/kotoy` の順に探します。
+
+## Container
+
+| メソッド | 戻り値 |
+| --- | --- |
+| `create_item(body, *, request_id=None)` | 書いたアイテム（`_lsn`・`_ts` 付き） |
+| `upsert_item(body, *, if_match=None, request_id=None)` | 同上 |
+| `replace_item(body, *, if_match=None, request_id=None)` | 同上 |
+| `delete_item(id, partition_key, *, if_match=None, request_id=None)` | `None` |
+| `read_item(id, partition_key, *, consistency=None)` | アイテムか `None` |
+| `read_partition(partition_key, *, consistency=None)` | 論理パーティションの全アイテム（`id` 順） |
+| `query_items(query, *, parameters=None, partition_key=None, consistency=None)` | 結果のリスト |
+| `batch(partition_key, *, request_id=None)` | `Batch` を渡すコンテキストマネージャー。抜けるときに確定する |
+
+- **`request_id`:** UUID か文字列。省くと毎回新しく作ります。
+- **`if_match`:** 読んだアイテムの `_lsn`。
+- **`consistency`:** `LEVELS` の1つで、アカウントのレベル以下。
+- **`parameters`:** `{"@min": 10}` か `[{"name": "@min", "value": 10}]`。
+
+書き込みが拒否されると `WriteRejectedError`、要求が失敗すると `KotoyError` が発生します。
+
+## Batch
+
+`with container.batch("c1") as b:` の中で操作を積み、抜けるときに1つの要求で送ります。例外で抜けたときは送りません。
+
+| メンバー | 内容 |
+| --- | --- |
+| `create_item(body)` | 作成を積む |
+| `upsert_item(body, *, if_match=None)` | upsert を積む |
+| `replace_item(body, *, if_match=None)` | 置き換えを積む |
+| `delete_item(id, *, if_match=None)` | 削除を積む |
+| `lsn` | 確定後、バッチの LSN |
+| `items` | 確定後、操作ごとのアイテム（削除は `None`） |
+
+## 例外と定数
+
+| 名前 | 内容 |
+| --- | --- |
+| `KotoyError` | ゲートウェイが要求を受け付けなかった、時間切れ、セッションが閉じた |
+| `WriteRejectedError(KotoyError)` | 書き込みが拒否された。`status`（`conflict`、`not_found`、`precondition_failed`、`throttled`、`not_write_region`）と `results`（操作ごとの判定） |
+| `LEVELS` | `("eventual", "prefix", "session", "bounded", "strong")`。弱い順 |
+
+## LocalAccount
+
+`LocalAccount(directory, *, regions=("tokyo", "osaka"), write_region=None, partitions=2, members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0), throttle_timeout_ms=10000, strong_timeout_ms=10000, executable=None)`
+
+1台のホストにアカウントを起動します。引数の意味は[構成を選んで起動する](../guides/README.md#localaccount-の引数)にあります。`with` で入ると `start()`、抜けると `stop()` を呼びます。
+
+| メンバー | 内容 |
+| --- | --- |
+| `start(timeout=90)` | 全メンバーを起動し、全グループにリーダーが立つまで待つ |
+| `stop()` | コンソールと全メンバーを止める |
+| `client(region, **options)` | そのリージョンの `Client`。`options` は `member` など |
+| `start_node(region, member)` | メンバーのプロセスを起動する。動いていれば何もしない。ログのパスを返す |
+| `stop_node(region, member)` | 強制終了する |
+| `pause_node(region, member)` | SIGSTOP で凍結する |
+| `resume_node(region, member)` | SIGCONT で再開する |
+| `node_states()` | `{"tokyo/1": "running" \| "paused" \| "stopped", ...}` |
+| `console(port=0, timeout=60, control=True)` | Web コンソールを起動して URL を返す。`control` なら画面からメンバーを操作できる |
+| `topology(name="topology.json", **changes)` | 設定を書き出してパスを返す。`changes` で項目を上書きした別ファイルを作れる |
+| `path`・`spec`・`regions`・`members`・`binary` | 設定ファイルのパス、設定の内容、リージョン、メンバー数、`kotoy` の場所 |
+
+### メンバーの操作を中継するしくみ
+
+`console(control=True)` は、`127.0.0.1` のランダムなポートに小さな HTTP サーバーを立て、ランダムなトークンと一緒にコンソールへ渡します（`KOTOY_CONTROL_URL`、`KOTOY_CONTROL_TOKEN`）。コンソールは画面からの操作をここへ中継し、`LocalAccount` が `stop_node` などを呼びます。トークンが一致しない要求は拒否します。
+
+## jepsen
+
+`kotoydb.jepsen` は、障害を注入しながら履歴を記録し、整合性レベルの約束を検査します。[Jepsen 風に整合性を検査する](../guides/jepsen.md)
+
+| 関数 | 内容 |
+| --- | --- |
+| `run(account, *, duration=20.0, nemesis="none", interval=3.0, clients_per_region=1, keys=4, seed=None, ...)` | 各リージョンのクライアントで読み書きし、障害を注入して、履歴を返す。`nemesis` は `none`、`kill`、`pause`、`region`、`mixed` |
+| `check(history, consistency, *, bound_versions=None)` | 履歴をレベルの約束で検査した結果 |
+| `format_report(result)` | 検査結果の表 |

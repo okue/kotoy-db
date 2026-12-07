@@ -1,42 +1,51 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="840" height="436" viewBox="0 0 840 436" role="img" aria-labelledby="title desc">
-  <title id="title">RangeDB の SQL 実行と Raft ログ適用</title>
-  <desc id="desc">ゲートウェイでは SqlSession が Calcite を通じて範囲を読み、RangeDatabase が取引を調整する。共にグループ別クライアントから Ratis に命令を送る。各メンバーでは DatabaseStateMachine が確定ログを RocksReplica 経由で RocksDB に適用する。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="430" viewBox="0 0 880 430" role="img" aria-labelledby="title description">
+  <title id="title">kotoy node の内部構成</title>
+  <desc id="description">osaka のメンバー n2 の1プロセスの中で、p0 グループの Ratis RaftServer が確定したログを PartitionStateMachine に渡し、DocumentPartition が LSN や change feed を計算して、RocksReplica が1つのバッチで保存する。このグループのリーダーのときだけ動く Replicator は、書き込みリージョン tokyo の p0 グループから feed と global を long poll で受け取り、自グループに doc_replicate を送り、確定した LSN を tokyo に doc_ack で返す。p1 以降のパーティションも同じ構成で同じプロセスに並ぶ。</desc>
   <defs>
-    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7Z" fill="#426273"/></marker>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#466071"/></marker>
     <style>
-      text {font:16px system-ui,sans-serif;fill:#193744;text-anchor:middle}
-      .heading {font-size:18px;font-weight:650;text-anchor:start}
-      .name {font-weight:650}
-      .wire {fill:none;stroke:#426273;stroke-width:2;marker-end:url(#arrow)}
+      text { font-family: system-ui, sans-serif; fill: #183845; text-anchor: middle; font-size: 16px }
+      .name { font-size: 20px; font-weight: 650 }
+      .bold { font-weight: 650 }
+      .sub { font-size: 14px }
+      .start { text-anchor: start }
+      .edge { fill: none; stroke: #466071; stroke-width: 2; marker-end: url(#arrow) }
     </style>
   </defs>
-  <rect x="6" y="6" width="828" height="237" rx="12" fill="#eef5f8" stroke="#adc2cb"/>
-  <text x="25" y="36" class="heading">ゲートウェイ JVM · kotoy-raft --ranges</text>
-  <rect x="26" y="55" width="382" height="76" rx="8" fill="white" stroke="#adc2cb"/>
-  <text x="217" y="85" class="name">SELECT · SqlSession / Apache Calcite</text>
-  <text x="217" y="112">KeyValueTable がキー条件を get / scan に変換</text>
-  <rect x="432" y="55" width="382" height="76" rx="8" fill="white" stroke="#adc2cb"/>
-  <text x="623" y="85" class="name">KVS 取引 · RangeDatabase</text>
-  <text x="623" y="112">各参加者の準備・決定の記録・適用を調整</text>
-  <path class="wire" d="M217 131 V152 H320 V169"/>
-  <path class="wire" d="M623 131 V152 H520 V169"/>
-  <rect x="153" y="172" width="534" height="51" rx="8" fill="#dcebf0" stroke="#adc2cb"/>
-  <text x="420" y="204" class="name">RaftRangeGroup → ClusterClient → Ratis クライアント</text>
-  <path d="M420 223 V297" stroke="#426273" stroke-width="2"/>
-  <rect x="434" y="251" width="245" height="29" rx="4" fill="white"/>
-  <text x="547" y="272">gRPC · 対象グループへ</text>
-  <rect x="6" y="297" width="828" height="134" rx="12" fill="#edf5ef" stroke="#abc1b0"/>
-  <text x="25" y="325" class="heading">Raft グループ · 3 メンバー</text>
-  <path class="wire" d="M420 297 V335 H145 V350"/>
-  <rect x="24" y="354" width="238" height="60" rx="8" fill="white" stroke="#abc1b0"/>
-  <text x="143" y="379" class="name">Apache Ratis</text>
-  <text x="143" y="401">ログ複製・過半数で確定</text>
-  <path class="wire" d="M262 384 H295"/>
-  <rect x="300" y="354" width="240" height="60" rx="8" fill="white" stroke="#abc1b0"/>
-  <text x="420" y="379" class="name">DatabaseStateMachine</text>
-  <text x="420" y="401">各メンバーで確定順に適用</text>
-  <path class="wire" d="M540 384 H573"/>
-  <rect x="578" y="354" width="237" height="60" rx="8" fill="#fff1db" stroke="#c8b499"/>
-  <text x="697" y="379" class="name">RocksReplica / RocksDB</text>
-  <text x="697" y="401">データと適用位置を永続化</text>
+  <rect width="880" height="430" fill="#f8faf9" rx="12"/>
+  <rect x="20" y="20" width="840" height="310" rx="10" fill="#eef3f6" stroke="#c5d2d9"/>
+  <text x="440" y="52" class="name">kotoy node（osaka のメンバー n2）</text>
+
+  <rect x="40" y="76" width="240" height="68" rx="8" fill="#e2f1eb" stroke="#94aaa1"/>
+  <text x="160" y="104" class="bold">Ratis RaftServer</text>
+  <text x="160" y="128" class="sub">p0 グループのメンバー n2</text>
+  <path class="edge" d="M280 110 H316"/>
+  <rect x="320" y="76" width="240" height="68" rx="8" fill="#e2f1eb" stroke="#94aaa1"/>
+  <text x="440" y="104" class="bold">PartitionStateMachine</text>
+  <text x="440" y="128" class="sub">確定ログの適用・long poll</text>
+  <path class="edge" d="M560 110 H596"/>
+  <rect x="600" y="76" width="240" height="68" rx="8" fill="#e2f1eb" stroke="#94aaa1"/>
+  <text x="720" y="104" class="bold">DocumentPartition</text>
+  <text x="720" y="128" class="sub">LSN・feed・ack・global</text>
+  <path class="edge" d="M720 144 V192"/>
+  <rect x="600" y="196" width="240" height="68" rx="8" fill="#fff2da" stroke="#d6c39e"/>
+  <text x="720" y="224" class="bold">RocksReplica</text>
+  <text x="720" y="248" class="sub">記録と適用位置を1バッチで保存</text>
+  <text x="720" y="294" class="sub">p1 以降も同じ構成で</text>
+  <text x="720" y="314" class="sub">同じプロセスに並ぶ</text>
+
+  <rect x="40" y="196" width="520" height="116" rx="8" fill="#e4eff7" stroke="#99adb8"/>
+  <text x="300" y="222" class="bold">Replicator（このグループのリーダーのときだけ動く）</text>
+  <text x="56" y="250" class="sub start">取り込み: tokyo に doc_feed を long poll し、自グループに doc_replicate</text>
+  <text x="56" y="274" class="sub start">global: tokyo に doc_status を long poll し、global だけを doc_replicate</text>
+  <text x="56" y="298" class="sub start">ack: 自グループで確定した LSN を tokyo に doc_ack</text>
+  <path class="edge" d="M110 196 V148"/>
+  <text x="120" y="178" class="sub start">doc_replicate</text>
+
+  <path class="edge" d="M180 312 V360"/>
+  <text x="190" y="342" class="sub start">doc_ack</text>
+  <path class="edge" d="M400 362 V316"/>
+  <text x="410" y="342" class="sub start">feed・global</text>
+  <rect x="40" y="364" width="520" height="50" rx="8" fill="#e2f1eb" stroke="#94aaa1"/>
+  <text x="300" y="395">tokyo の p0 グループ（書き込みリージョン）</text>
 </svg>

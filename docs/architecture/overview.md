@@ -1,80 +1,79 @@
-# kotoy-db の設計
+# 設計の全体像
 
-KV 操作と SQL はストレージの読み書きに変換される。単一ノードでは RocksDB が更新を確定し、分散構成では Apache Ratis が各 Raft グループで適用する命令の順序を確定する。Calcite は SELECT の計画と実行を担当する。
+kotoy-db は、Azure Cosmos DB 風のドキュメントデータベースである。アイテム（JSON ドキュメント）をパーティションキーで物理パーティションに振り分け、物理パーティションごと・リージョンごとに Raft グループを置く。各メンバーは、確定したログを RocksDB に適用する。
 
-## 構成ごとに何を分散するか
+実装は1つで、standalone・single region・multi region の違いは、グループのメンバー数とリージョン数だけである。用語は[基本の概念](../concepts.md)にある。
 
-| 構成 | 1つのキーの保存先 | 更新の確定単位 | クライアントが選べる読み方 |
+## 構成ごとに何が変わるか
+
+| 構成 | 1件のアイテムの保存先 | 書き込みの確定 | 読み方 |
 | --- | --- | --- | --- |
-| 単一ノード | 1プロセスが開く RocksDB | 1ストアの同期書き込みバッチ | 同じストアの確定状態、取引内では自分の変更を含む |
-| ClusterDB | 固定3メンバーの1グループに同じキー空間を複製 | グループ内の過半数でログを確定 | 自動コミットの get・SELECT は Strong、Session、Eventual |
-| RangeDB | キー範囲ごとに担当グループを選び、その3メンバーに複製 | 各グループの Raft と、グループ間の2相コミット | カタログを照合した Strong の get・scan・SELECT |
+| standalone | 1メンバーの Raft グループ | 1台のログに書いた時点（過半数 1/1） | どの整合性レベルでも、その1台から読む |
+| single region | 3メンバーの Raft グループ | 3台の過半数（2台）に複製した時点 | Strong・Bounded はログ経由、Session・Prefix・Eventual はメンバーの適用済み状態から |
+| multi region | 上と同じグループを、リージョンごとに1つずつ持つ | 書き込みリージョンのグループで確定。他のリージョンへは非同期に複製 | 整合性レベルで、待つ相手と読むメンバーが変わる |
 
-両グループにまたがる取引では各参加グループの過半数と、決定を記録するコーディネーターグループの過半数が必要になる。コーディネーターもデータを担当できる。ClusterDB と RangeDB のキー空間は独立している。
+![クライアントはゲートウェイを通して読み書きする。standalone は1メンバー、single region は3メンバーで確定し、multi region は書き込みリージョンから他リージョンへ change feed で複製する](architecture.svg)
 
-## 接続とデータ配置
+## 1件の書き込みと読み取りの経路
 
-![RangeDB からゲートウェイを経由し、キー範囲を担当する2つの Raft グループに接続する経路](architecture.svg)
+1. **クライアント:** Python の `Client` は、自リージョンのゲートウェイ `kotoy gateway` を子プロセスとして起動し、標準入出力で JSON Lines をやり取りする。Web コンソールは、リージョンごとのゲートウェイを1つのプロセスに持つ。
+2. **ゲートウェイ:** パーティションキーのハッシュで物理パーティションを選ぶ。書き込みは書き込みリージョンのグループへ `doc_write` として送る。読み取りとクエリは、整合性レベルに応じて自リージョンか書き込みリージョンへ送る。[Gateway](../../server/src/main/kotlin/kotoy/gateway/Gateway.kt)
+3. **メンバー:** Ratis がログの順序を確定し、各メンバーの `PartitionStateMachine` が `DocumentPartition` に渡す。`DocumentPartition` は条件（存在、`if_match`）を検査して LSN を採番し、アイテム・LSN・change feed を `RocksReplica` に1つのバッチで保存する。[DocumentPartition](../../server/src/main/kotlin/kotoy/partition/DocumentPartition.kt)
+4. **複製（multi region）:** 他のリージョンでは、グループのリーダーで動く `Replicator` が書き込みリージョンの feed を読み、自グループのログで確定する。確定した LSN は `doc_ack` で書き込みリージョンに返す。[複製の流れ](multi-region.md#1件の書き込みが全リージョンに届くまで)
 
-図は `account/m` で分割した例。ゲートウェイは A の配置カタログを参照し、`account/a` を A に、境界キー `account/m` と `account/z` を B に振り分ける。各グループは独立してログを複製し、各メンバーが自分の RocksDB に適用する。
+![kotoy node の1プロセスが、全パーティションの Raft メンバーを持つ。各メンバーは PartitionStateMachine、DocumentPartition、RocksReplica の順に命令を適用する。書き込みリージョン以外では、レプリケーターが change feed を取り込み、ack を返す](internals.svg)
 
 ## 読み進め方
 
-1. [ストレージ](storage.md)で、1件の put がいつ永続化され、SSTable になるかを追う。
-2. [Raft と冗長性](raft.md)で、その put を3メンバーに複製した場合の成功条件と読み取りの鮮度を確認する。
-3. [取引の分離](transactions.md)と[範囲取引](range-transactions.md)で、送金中の競合・障害をどう扱うかを追う。
-4. [読み取り最適化](reads.md)で、同じ WHERE・LIMIT でも構成により走査量が変わる理由を確認する。
+1. [ストレージ](storage.md)で、アイテムが RocksDB のどのキーに入り、いつ永続化されるかを追う。
+2. [Raft と冗長性](raft.md)で、1つのグループが1台または3台で何に耐えられるかを確認する。
+3. [取引の分離と確定](transactions.md)で、同時更新を `if_match` とバッチでどう扱うかを追う。
+4. [クエリの実行](query.md)で、SQL の WHERE と ORDER BY がどこで評価されるかを確認する。
+5. [リージョン間の複製と整合性](multi-region.md)で、リージョン間の複製と整合性レベルの保証を確認する。
 
-## 内部構成とリクエストの流れ
+## モジュールとパッケージ
 
-![RangeDB 内部で Apache Calcite が SELECT を評価し、Apache Ratis がグループごとの命令を複製し、RocksDB が適用結果を保存する流れ](internals.svg)
+Gradle のプロジェクトは3つである。矢印は依存の向きを示す。`sql` はクエリの解析と評価だけを持ち、ストレージにも Raft にも依存しない。
 
-- **読み取り** — たとえば `SELECT v FROM kv WHERE k = ?` はゲートウェイの Calcite で実行する。`KeyValueTable` がキーの等価条件を一点検索に変換し、`RangeDatabase` の reader が担当グループに読み取り命令を送る。読み取り前後でカタログが変われば文全体を再実行する。一部のキー順 LIMIT は専用経路を使う。[読み取り最適化](reads.md)
-- **書き込み** — 範囲をまたぐ KVS 取引では、ゲートウェイが各グループへ準備や適用の命令を送る。Ratis はグループごとに命令の順序を確定し、各メンバーの `DatabaseStateMachine` が `RocksReplica` に渡す。複数グループの結果をそろえるのは `RangeDatabase` の2相コミットである。[分散取引の設計](range-transactions.md)
+```mermaid
+flowchart LR
+    server["server<br/>kotoy コマンド"] --> sql["sql<br/>Cosmos DB 風 SQL"]
+    server --> storage["storage<br/>RocksReplica"]
+    server --> ratis["Apache Ratis"]
+    storage --> rocks["RocksDB"]
+```
 
-## モジュール構成
+`server` の中は、プロセスの種類と層でパッケージを分けている。
 
-Kotlin の `client` モジュールは JSON Lines を使って CLI サーバーに TCP 接続する。ストレージや SQL の実装をクライアントに組み込む必要はない。
-
-矢印は本番コードの Gradle プロジェクト依存を示す。CLI と Raft ノードの起動時に RocksDB 実装を選ぶ。SQL のテストでは実際の RocksDB を使う。
-
-![cli と raft から sql・storage を経由して storage-api に至るモジュール依存](module-dependencies.svg)
+```mermaid
+flowchart TB
+    cli["kotoy.cli<br/>Main（サブコマンドの振り分け）"]
+    node["kotoy.node<br/>runNode・Replicator"]
+    gateway["kotoy.gateway<br/>Gateway・runGateway"]
+    console["kotoy.console<br/>Console・Control・runConsole"]
+    partition["kotoy.partition<br/>Member・PartitionStateMachine<br/>DocumentPartition・GroupClient"]
+    topology["kotoy.topology<br/>Topology・キーの形式・擬似 RTT"]
+    cli --> node
+    cli --> gateway
+    cli --> console
+    console --> gateway
+    node --> partition
+    gateway --> partition
+    console --> partition
+    partition --> topology
+    gateway --> topology
+    node --> topology
+```
 
 | 変更したいこと | 主に扱う場所 | 守る契約 |
 | --- | --- | --- |
-| エンジンの追加 | 単一ノードは `StorageEngine` と `DatabaseStore`、複製は `ReplicatedStateMachine` を実装する | キー順・両端を含む走査・取引の原子性。複製ではログ位置と更新の同時永続化、チェックポイントからの再開も必要 |
-| SQL のプラン・pushdown | `sql` の `SqlSession` と Calcite アダプター | 組み込み KV は `KeyValueReader` と `KeyValueStore`、ユーザーテーブルは `TableRecords` を介してデータを扱う。エンジン固有の型は SQL に渡さない |
-| クライアント通信 | 単一ノードは `cli` の `DatabaseSession`、Python は `_transport.py` | セッションごとの操作順と切断時の終了処理を保つ |
-| 範囲分割・分散取引 | `raft.range` の `RangeDatabase` | グループごとの順序付き読み取り・ページ走査・原子的な比較更新を `RangeGroup` が提供する。読んだ結果はカタログの再検証後に返す |
+| API と整合性レベル | `kotoy.gateway` の `Gateway` | 書き込みは書き込みリージョンへ送る。読み取りはアカウントより弱いレベルだけを受け付ける |
+| 書き込みの判定と LSN | `kotoy.partition` の `DocumentPartition` | 判断はログに含まれる値だけで決める。どのメンバーで適用しても同じ結果にするため |
+| Raft の命令とログ経由の読み取り | `kotoy.partition` の `Command`・`PartitionStateMachine` | 命令は 512 KiB まで。保留した読み取り（long poll）は、適用の後に起こす |
+| リージョン間の複製 | `kotoy.node` の `Replicator` | 取り込みは LSN の欠番を作らない。ack は実際に確定した LSN 以下だけを送る |
+| SQL の構文・関数 | `sql` の `Parser` と `Eval` | 評価は例外を投げない。ログ経由の読み取りでは、同じ評価がステートマシンの中で動くため |
+| 保存形式 | `storage` の `RocksReplica` | アイテム・記録・適用位置を1つの同期 WriteBatch で保存する |
+| 設定ファイル | `kotoy.topology` の `Topology` | 読み込み時に全条件を検証する。パーティションの決め方（ハッシュ）は変えない |
+| Web コンソール | `kotoy.console` と `console.html` | Raft のメンバーを持たず、外から観察する。表示は文字列として扱い、HTML として解釈しない |
 
-`RangeSession` は要求を解釈して SQL を実行する。範囲をまたぐ SELECT では、文全体を `RangeDatabase.consistentRead` の中で評価する。カタログが変わると文を再実行するため、このコールバックは読み取り専用とする。分割の移動順序、2相コミットの決定、再試行を引き継ぐ条件は範囲分割の設計にまとめた。[範囲分割と複数グループの取引](range-transactions.md)
-
-### モジュール変更時の互換性
-
-- `sql` の公開クラス `KeyValueTable` は Calcite の `FilterableTable` を実装する。この型を使う Kotlin 呼び出し元には Calcite が必要なので、Gradle では Calcite を API 依存にしている。
-- 範囲取引の `Catalog`、`Operation`、参加者の準備レコードは再起動後に JSON から復元する。フィールド名を変える場合は、既存カタログと進行中の取引も新しい実装で読めるようにする必要がある。復旧の検証箇所は [RangeRecoveryTest](../../raft/src/test/kotlin/kotoy/raft/range/RangeRecoveryTest.kt) にある。
-
-## クライアント通信とセッション
-
-サーバーの `DatabaseSession` は KVS 操作、SQL 実行、トランザクションの開始・終了を提供する。現在の `JsonLinesSession` は入力をこれらの操作に変換し、結果やエラーを JSON で返す。TCP と標準入出力は同じアダプターを使う。
-
-通信方式を追加する場合は、論理セッションごとに `DatabaseSession` を作り、その操作と終了処理を同じ所有スレッドで順に実行する。切断時はセッションを閉じて未確定の変更をロールバックする。この契約はストレージのトランザクションがスレッド所有のロックを使うために必要となる。
-
-Python の `KotoyDB` は操作とトランザクション単位の排他制御を担当し、接続・要求送信・応答の復号・切断を内部のトランスポートに委譲する。
-
-### ストレージと SQL の境界
-
-CLI の入口がエンジンを1回選ぶ。起動とチェックポイントコマンドは `StorageEngine.open` を呼び、返された `DatabaseStore` の寿命を管理する。エンジンを追加する際は open の新規作成可否、チェックポイント、close と KVS の契約を実装する。現在の選択は RocksDB で、実行時のエンジン選択オプションは未提供。セッションは読み書き可能なストアを受け取り、SQL の表には読み取りインターフェースを渡す。条件付き更新の原子性、キー順と範囲の両端を含むこと、トランザクションの所有権はこの境界の契約となる。flush と compaction は RocksDB が管理する。
-
-Calcite の SELECT は実行開始から結果の読み出し完了まで、ストレージの `consistentRead` 内で同じ状態を読む。RocksDB 実装はこの間ストアのロックを保持し、並行する他の接続の読み書きは待機する。専用の上位 N 件検索は1回の `orderedScan` 内で完結する。
-
-SQL の接続・バインド・結果変換は `sql` モジュールの `SqlSession` が担当する。クライアント接続ごとにそのインスタンスを持ち、JDBC 接続は初回の JDBC クエリで開く。
-
-## SQL テーブルの保存と複製
-
-| 操作 | 単一ノード | 単一 Raft グループ |
-| --- | --- | --- |
-| CREATE TABLE・INSERT | SQL モジュールが定義と主キーを検査する。明示的な取引では SQL レコードと KV の変更を同じ WriteBatch で確定する | 文ごとに1件のログを複製する。各メンバーがログ順に検査し、SQL レコード・要求 ID の結果・適用位置を一緒に保存する |
-| SELECT | 読み取り時点のカタログを Calcite に登録し、同じストアから行を読む | 整合性モードで決めた読み取り位置に従い、対象メンバーでカタログと行を読む |
-
-ユーザーテーブルでは主キーの等価条件も現在はテーブル走査で評価する。組み込みテーブル `KV` ではキーの等価条件をストレージの get に渡せる。[レコードの保存形式](storage.md#sql-テーブルと-column-family) · [WHERE の実行経路](reads.md)
+テストは、`storage` と `sql` の単体テスト、`server` の Raft グループの統合テスト（選挙・分断・スナップショット）、Python の統合テスト（`python/test_client.py`、`python/test_jepsen.py`）からなる。`./gradlew check` がすべてを実行する。

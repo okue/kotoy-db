@@ -1,0 +1,1251 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kotoy-db コンソール</title>
+<style>
+:root {
+  --bg: #f5f6f8; --panel: #ffffff; --panel-2: #f9fafb; --border: #e2e5e9; --border-strong: #cdd2d8;
+  --text: #1c2127; --muted: #626b76; --faint: #8b939d;
+  --accent: #2557d6; --accent-soft: #e8eefc; --accent-text: #1d46ad;
+  --ok: #1a7f45; --ok-soft: #e3f4ea; --warn: #9a5b00; --warn-soft: #fdf1d8; --bad: #c4282d; --bad-soft: #fde8e8;
+  --idle: #6b7280; --idle-soft: #eef0f3;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 1px 3px rgba(16, 24, 40, .05);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111418; --panel: #181c21; --panel-2: #1d2228; --border: #2b3139; --border-strong: #3a424c;
+    --text: #e6e9ed; --muted: #9aa4af; --faint: #77818c;
+    --accent: #6f9bff; --accent-soft: #1d2a47; --accent-text: #a9c2ff;
+    --ok: #4cc37f; --ok-soft: #16301f; --warn: #e3a646; --warn-soft: #33270f; --bad: #ff6b6b; --bad-soft: #3a1a1b;
+    --idle: #9aa4af; --idle-soft: #252b32;
+    --shadow: none; color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", "Segoe UI", sans-serif; }
+button, input, select, textarea { font: inherit; color: inherit; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.muted { color: var(--muted); }
+.faint { color: var(--faint); }
+.app { display: grid; grid-template-columns: 216px 1fr; grid-template-rows: 56px 1fr; height: 100vh; }
+
+/* top bar */
+.topbar { grid-column: 1 / 3; display: flex; align-items: center; gap: 16px; padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 650; font-size: 15px; width: 184px; flex: none; }
+.brand .mark { width: 22px; height: 22px; border-radius: 6px; background: var(--accent); display: grid; place-items: center; color: #fff; font-size: 12px; font-weight: 700; }
+.context { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; flex-wrap: wrap; }
+.field { display: flex; align-items: center; gap: 6px; }
+.field > span { color: var(--muted); font-size: 12px; }
+select, input[type=text], input[type=search], textarea { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 6px; padding: 5px 8px; }
+select:focus, input:focus, textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+select:disabled { opacity: .5; }
+.override { font-size: 11px; color: var(--warn); background: var(--warn-soft); border-radius: 4px; padding: 1px 6px; }
+.chip-button { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border-strong); background: var(--panel-2); border-radius: 999px; padding: 3px 10px; cursor: pointer; font-size: 12.5px; }
+.chip-button:hover { border-color: var(--accent); }
+.freshness { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; background: var(--idle); }
+.dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
+.switch { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+
+/* side bar */
+.sidebar { background: var(--panel); border-right: 1px solid var(--border); padding: 12px 8px; overflow-y: auto; }
+.nav-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; background: none; border-radius: 6px; cursor: pointer; text-align: left; color: var(--text); }
+.nav-item:hover { background: var(--panel-2); }
+.nav-item.active { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+.nav-item svg { width: 18px; height: 18px; flex: none; }
+.nav-item .count { margin-left: auto; font-size: 11px; font-weight: 600; border-radius: 999px; padding: 0 7px; background: var(--bad); color: #fff; }
+.nav-item .count.warn { background: var(--warn); }
+.nav-section { font-size: 11px; color: var(--faint); padding: 14px 10px 4px; letter-spacing: .04em; }
+.sidebar .account-box { margin: 16px 6px 0; padding: 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; color: var(--muted); }
+.account-box b { color: var(--text); font-weight: 600; }
+
+/* main */
+main { overflow-y: auto; padding: 20px 28px 48px; }
+.page-head { display: flex; align-items: flex-end; gap: 16px; margin-bottom: 16px; }
+.page-head h1 { font-size: 20px; margin: 0; font-weight: 650; }
+.page-head p { margin: 2px 0 0; color: var(--muted); }
+.page-head .actions { margin-left: auto; display: flex; gap: 8px; }
+.banner { display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; border: 1px solid; }
+.banner.bad { background: var(--bad-soft); border-color: var(--bad); }
+.banner.warn { background: var(--warn-soft); border-color: var(--warn); }
+.banner.info { background: var(--accent-soft); border-color: var(--accent); }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); }
+.card + .card { margin-top: 16px; }
+.card-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.card-head h2 { font-size: 15px; margin: 0; font-weight: 650; }
+.card-head .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+.card-body { padding: 14px 16px; }
+.grid { display: grid; gap: 12px; }
+.kpis { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); margin-bottom: 16px; }
+.kpi { padding: 14px 16px; border-radius: 10px; background: var(--panel); border: 1px solid var(--border); box-shadow: var(--shadow); text-align: left; cursor: default; }
+button.kpi { cursor: pointer; }
+button.kpi:hover { border-color: var(--accent); }
+.kpi .label { color: var(--muted); font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+.kpi .value { font-size: 26px; font-weight: 650; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.kpi .note { font-size: 12px; color: var(--muted); }
+.kpi.bad { border-color: var(--bad); background: var(--bad-soft); } .kpi.bad .value { color: var(--bad); }
+.kpi.warn { border-color: var(--warn); background: var(--warn-soft); } .kpi.warn .value { color: var(--warn); }
+.badge { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 600; border-radius: 4px; padding: 1px 7px; white-space: nowrap; background: var(--idle-soft); color: var(--idle); }
+.badge.ok { background: var(--ok-soft); color: var(--ok); } .badge.warn { background: var(--warn-soft); color: var(--warn); }
+.badge.bad { background: var(--bad-soft); color: var(--bad); } .badge.accent { background: var(--accent-soft); color: var(--accent-text); }
+.btn { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border-strong); background: var(--panel); border-radius: 6px; padding: 5px 12px; cursor: pointer; white-space: nowrap; }
+.btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-text); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary:hover:not(:disabled) { color: #fff; filter: brightness(1.08); }
+.btn.danger { color: var(--bad); border-color: var(--bad); }
+.btn.danger.solid { background: var(--bad); color: #fff; }
+.btn.small { padding: 2px 8px; font-size: 12px; }
+.btn.ghost { border-color: transparent; background: none; }
+.kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--border-strong); border-radius: 4px; padding: 0 4px; color: var(--muted); }
+
+/* tables */
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { font-size: 12px; color: var(--muted); font-weight: 600; background: var(--panel-2); position: sticky; top: 0; }
+tbody tr.clickable { cursor: pointer; }
+tbody tr.clickable:hover { background: var(--panel-2); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.table-wrap { overflow-x: auto; }
+.preview { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+
+/* region x partition matrix */
+.matrix th, .matrix td { text-align: center; }
+.matrix td.cell { padding: 6px; }
+.group { border-radius: 8px; padding: 8px 10px; text-align: left; border: 1px solid var(--border); background: var(--panel-2); cursor: pointer; width: 100%; }
+.group:hover { border-color: var(--accent); }
+.group.ok { border-left: 4px solid var(--ok); } .group.warn { border-left: 4px solid var(--warn); background: var(--warn-soft); }
+.group.bad { border-left: 4px solid var(--bad); background: var(--bad-soft); }
+.group .line1 { display: flex; gap: 8px; align-items: center; font-weight: 600; }
+.group .line2 { font-size: 12px; color: var(--muted); }
+
+/* members */
+.regions { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.regions > .card { margin-top: 0; }
+.region-card .members { display: grid; gap: 8px; }
+.member { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.member .name { font-family: var(--mono); font-weight: 600; }
+.member .state { font-size: 12px; color: var(--muted); }
+.member .ops { display: flex; gap: 4px; }
+.member.down { background: var(--bad-soft); border-color: var(--bad); }
+.member.paused { background: var(--warn-soft); border-color: var(--warn); }
+
+/* replication detail */
+.report th.member-head { text-align: center; }
+.report td { text-align: center; font-variant-numeric: tabular-nums; padding: 5px 10px; }
+.report td.rowhead, .report th.rowhead { text-align: left; color: var(--muted); font-weight: 500; white-space: nowrap; }
+.report td.diff { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
+.report td.stale { color: var(--faint); font-style: italic; }
+.report th.region-head { text-align: center; border-left: 2px solid var(--border-strong); }
+.report td.first, .report th.first { border-left: 2px solid var(--border-strong); }
+.role.leader { color: var(--accent-text); font-weight: 650; } .role.candidate { color: var(--warn); } .role.none { color: var(--bad); }
+.flash { animation: flash 2s ease-out; }
+@keyframes flash { from { background: var(--accent-soft); } to { background: transparent; } }
+.lagbar { height: 6px; background: var(--idle-soft); border-radius: 3px; position: relative; overflow: hidden; margin-top: 4px; }
+.lagbar > i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--warn); border-radius: 3px; }
+.legend { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 12.5px; }
+.legend dt { font-weight: 600; } .legend dd { margin: 0; color: var(--muted); }
+
+/* events */
+.events { list-style: none; margin: 0; padding: 0; }
+.events li { display: grid; grid-template-columns: 70px 12px 1fr; gap: 10px; padding: 7px 0; border-bottom: 1px dashed var(--border); align-items: baseline; }
+.events li:last-child { border-bottom: 0; }
+.events time { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.events .detail { font-size: 12px; color: var(--muted); }
+
+/* data explorer */
+.explorer { display: grid; grid-template-columns: 230px 1fr; gap: 16px; align-items: start; }
+.containers { display: grid; gap: 6px; }
+.container-item { text-align: left; border: 1px solid var(--border); background: var(--panel); border-radius: 8px; padding: 8px 10px; cursor: pointer; }
+.container-item.active { border-color: var(--accent); background: var(--accent-soft); }
+.container-item .name { font-weight: 600; }
+.container-item .sub { font-size: 12px; color: var(--muted); }
+.filter-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.filter-bar .prefix { font-family: var(--mono); font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.filter-bar input { flex: 1; min-width: 220px; font-family: var(--mono); font-size: 12.5px; }
+.result-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12.5px; color: var(--muted); padding: 8px 16px; border-bottom: 1px solid var(--border); }
+.empty { padding: 36px 16px; text-align: center; color: var(--muted); }
+.empty b { display: block; color: var(--text); margin-bottom: 4px; }
+.error-box { margin: 12px 16px; padding: 10px 12px; border-radius: 8px; background: var(--bad-soft); color: var(--bad); border: 1px solid var(--bad); white-space: pre-wrap; }
+.success-box { margin: 12px 0; padding: 10px 12px; border-radius: 8px; background: var(--ok-soft); color: var(--ok); border: 1px solid var(--ok); }
+
+/* query */
+.editor { width: 100%; min-height: 120px; resize: vertical; font-family: var(--mono); font-size: 13px; line-height: 1.55; }
+.query-grid { display: grid; grid-template-columns: 1fr 300px; gap: 14px; }
+.query-side { display: grid; gap: 10px; align-content: start; }
+.query-side label { display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); padding: 0 12px; }
+.tab { border: 0; background: none; padding: 10px 12px; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tab.active { color: var(--accent-text); border-bottom-color: var(--accent); font-weight: 600; }
+.stats { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); padding: 14px 16px; }
+.stat { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.stat .label { font-size: 12px; color: var(--muted); }
+.stat .value { font-size: 18px; font-weight: 650; }
+pre.json { margin: 0; padding: 12px 16px; font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; word-break: break-word; max-height: 560px; overflow: auto; }
+
+/* feed */
+.feed-entry { display: grid; grid-template-columns: 90px 1fr; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); }
+.feed-entry .lsn { font-family: var(--mono); font-size: 16px; font-weight: 650; }
+.feed-entry .writes { display: grid; gap: 4px; }
+.feed-entry details summary { cursor: pointer; }
+
+/* drawer, modal, popover, toast */
+.drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 100vw); background: var(--panel); border-left: 1px solid var(--border-strong); box-shadow: -8px 0 24px rgba(0,0,0,.12); display: flex; flex-direction: column; z-index: 20; }
+.drawer-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+.drawer-head h2 { margin: 0; font-size: 16px; }
+.drawer-body { padding: 14px 16px; overflow-y: auto; flex: 1; display: grid; gap: 12px; align-content: start; }
+.drawer-foot { padding: 12px 16px; border-top: 1px solid var(--border); display: flex; gap: 8px; flex-wrap: wrap; }
+.meta { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 13px; }
+.meta dt { color: var(--muted); } .meta dd { margin: 0; }
+.drawer textarea { min-height: 320px; width: 100%; font-family: var(--mono); font-size: 12.5px; resize: vertical; }
+.hint { font-size: 12.5px; color: var(--muted); }
+.hint.bad { color: var(--bad); }
+.backdrop { position: fixed; inset: 0; background: rgba(15, 20, 25, .35); z-index: 30; display: grid; place-items: center; }
+.dialog { background: var(--panel); border-radius: 12px; width: min(520px, 92vw); box-shadow: 0 20px 50px rgba(0,0,0,.25); }
+.dialog h2 { margin: 0; font-size: 16px; padding: 16px 18px 0; }
+.dialog .body { padding: 10px 18px; display: grid; gap: 8px; }
+.dialog ul { margin: 0; padding-left: 18px; }
+.dialog .foot { padding: 12px 18px 16px; display: flex; justify-content: flex-end; gap: 8px; }
+.popover { position: absolute; z-index: 25; background: var(--panel); border: 1px solid var(--border-strong); border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.15); padding: 12px 14px; width: 320px; }
+.toasts { position: fixed; left: 232px; bottom: 16px; display: grid; gap: 8px; z-index: 40; width: min(380px, 90vw); }
+.toast { background: var(--panel); border: 1px solid var(--border-strong); border-left-width: 4px; border-radius: 8px; padding: 10px 12px; box-shadow: 0 6px 20px rgba(0,0,0,.12); font-size: 13px; }
+.toast.ok { border-left-color: var(--ok); } .toast.warn { border-left-color: var(--warn); } .toast.bad { border-left-color: var(--bad); } .toast.info { border-left-color: var(--accent); }
+.toast .sub { color: var(--muted); font-size: 12px; }
+@media (max-width: 900px) {
+  .app { grid-template-columns: 1fr; grid-template-rows: auto auto 1fr; }
+  .sidebar { display: flex; overflow-x: auto; padding: 6px; border-right: 0; border-bottom: 1px solid var(--border); }
+  .nav-section, .account-box { display: none; }
+  .explorer, .query-grid { grid-template-columns: 1fr; }
+  .topbar { flex-wrap: wrap; height: auto; padding: 8px 12px; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand"><span class="mark">k</span>kotoy-db</div>
+    <div class="context" id="context"></div>
+    <div class="freshness" id="freshness"></div>
+    <label class="switch"><input type="checkbox" id="auto" checked> 自動更新</label>
+  </header>
+  <nav class="sidebar" id="nav" aria-label="ページ"></nav>
+  <main id="main"><div id="banner"></div><section id="page"></section></main>
+</div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<script>
+"use strict";
+
+// ---------- DOM helpers: every value from the API goes through text nodes, never through HTML ----------
+/** Children as h() and fill() accept them: nested arrays are flattened, null and false are skipped. */
+function nodes(children) {
+  return children.flat(Infinity).filter(c => c != null && c !== false).map(c => c instanceof Node ? c : document.createTextNode(String(c)));
+}
+/** Replaces the children of el, by the same rules as h(). */
+function fill(el, ...children) { el.replaceChildren(...nodes(children)); }
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value == null || value === false) continue;
+    if (key === "class") el.className = value;
+    else if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else if (key === "value") el.value = value;
+    else if (["checked", "disabled", "selected", "hidden"].includes(key)) el[key] = !!value;
+    else el.setAttribute(key, value === true ? "" : String(value));
+  }
+  el.append(...nodes(children));
+  return el;
+}
+const ICONS = {
+  overview: ["M4 4h7v7H4z", "M13 4h7v7h-7z", "M4 13h7v7H4z", "M13 13h7v7h-7z"],
+  partitions: ["M12 3l9 5-9 5-9-5 9-5z", "M3 12.5l9 5 9-5", "M3 17l9 5 9-5"],
+  problems: ["M12 3l10 18H2L12 3z", "M12 10v5", "M12 18h.01"],
+  data: ["M4 5h16v14H4z", "M4 10h16", "M10 10v9"],
+  query: ["M4 6l6 6-6 6", "M12 18h8"],
+  feed: ["M5 6h14", "M5 12h14", "M5 18h9", "M17 16l2 2-2 2"],
+  requests: ["M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18z", "M12 7v5l3 2"],
+};
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8"); svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const d of ICONS[name]) { const p = document.createElementNS(svg.namespaceURI, "path"); p.setAttribute("d", d); svg.append(p); }
+  return svg;
+}
+const fmtTime = ts => new Date(ts).toLocaleTimeString("ja-JP", { hour12: false });
+const fmtDate = ts => new Date(ts).toLocaleString("ja-JP", { hour12: false });
+const ago = ms => ms < 1500 ? `${(ms / 1000).toFixed(1)} 秒前` : ms < 90000 ? `${Math.round(ms / 1000)} 秒前` : `${Math.round(ms / 60000)} 分前`;
+const compact = value => value === undefined ? "undefined" : JSON.stringify(value);
+const pretty = value => JSON.stringify(value, null, 2);
+const shortId = id => id ? id.slice(0, 8) : "";
+const uuid = () => crypto.randomUUID();
+const LEVEL_NAMES = { strong: "Strong", bounded: "Bounded staleness", session: "Session", prefix: "Consistent prefix", eventual: "Eventual" };
+const ROLE_NAMES = { leader: "リーダー", follower: "フォロワー", candidate: "候補", listener: "リスナー" };
+
+// ---------- state ----------
+const state = {
+  account: null, status: null, statusAt: 0, statusError: null, groups: null,
+  processes: null, lastSeen: {}, lastKnown: {}, lagSince: {}, flash: {},
+  events: [], requests: [], sessions: {}, counts: {}, page: "overview",
+  ctx: { region: null, consistency: null, member: "" },
+};
+const saved = JSON.parse(localStorage.getItem("kotoy.console") || "{}");
+
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
+  if (!response.ok) throw Object.assign(new Error(data.error || `HTTP ${response.status}`), { status: response.status });
+  return data;
+}
+
+const WRITES = new Set(["create", "upsert", "replace", "delete", "batch"]);
+const READS = new Set(["read", "read_partition", "query"]);
+
+/**
+ * Runs one operation through the gateway of the selected region. Reads use the selected consistency and
+ * member. Writes carry a request ID so that the request history can send them again unchanged.
+ */
+async function execute(op, args, { log = true, region = state.ctx.region } = {}) {
+  const body = { region, op, ...args };
+  if (READS.has(op)) {
+    body.consistency ??= state.ctx.consistency;
+    if (body.member === undefined && state.ctx.member && ["prefix", "eventual"].includes(body.consistency)) body.member = Number(state.ctx.member);
+  }
+  if (WRITES.has(op)) body.request_id ??= uuid();
+  const entry = { id: uuid(), at: Date.now(), body, region, op };
+  const started = performance.now();
+  try {
+    const reply = await api("/api/execute", body);
+    entry.reply = reply; entry.ms = reply.elapsedMs ?? performance.now() - started;
+    entry.status = reply.result?.status ?? "ok";
+    if (reply.result?.session) state.sessions[region] = reply.result.session;
+    else if (op === "session" || op === "clear_session") state.sessions[region] = reply.result;
+    return reply;
+  } catch (error) {
+    entry.error = error.message; entry.status = "error"; entry.ms = performance.now() - started;
+    throw error;
+  } finally {
+    if (log) { state.requests.unshift(entry); state.requests.length = Math.min(state.requests.length, 200); updateNav(); }
+    renderContext();
+  }
+}
+
+// ---------- the model behind every page: one Raft group per partition and region ----------
+const majority = () => Math.floor(state.account.members / 2) + 1;
+const regionLabel = r => r === state.account.writeRegion ? `${r}（書き込み）` : r;
+
+function processOf(region, member) {
+  return state.processes?.available ? state.processes.processes?.[`${region}/${member}`] ?? null : null;
+}
+
+function derive(rows) {
+  const account = state.account, now = Date.now();
+  return rows.map(row => {
+    const regions = {};
+    for (const region of account.regions) {
+      const members = (row.regions[region] || []).map(reply => {
+        const key = `${row.partition}/${region}/${reply.member}`;
+        const ok = !reply.error;
+        let data = { lsn: reply.lsn, global: reply.global, applied: reply.applied, acks: reply.acks || {}, mode: reply.mode,
+          role: reply.raft?.role, term: reply.raft?.term, leaderId: reply.raft?.leader, commit: reply.raft?.commit, last: reply.raft?.last };
+        if (ok) { state.lastSeen[`${region}/${reply.member}`] = now; state.lastKnown[key] = data; }
+        else data = { ...(state.lastKnown[key] || {}), role: null };
+        return { region, member: reply.member, ok, stale: !ok, ...data, process: processOf(region, reply.member) };
+      });
+      const up = members.filter(m => m.ok);
+      const leader = up.find(m => m.role === "leader");
+      regions[region] = {
+        region, members, reachable: up.length, leader: leader ? leader.member : null,
+        lsn: up.length ? Math.max(...up.map(m => m.lsn ?? 0)) : null,
+        term: up.length ? Math.max(...up.map(m => m.term ?? 0)) : null,
+        candidates: up.filter(m => m.role === "candidate").length,
+        leaderLsn: leader ? leader.lsn : null, leaderCommit: leader ? leader.commit : null,
+      };
+    }
+    const writer = regions[account.writeRegion];
+    const writerUp = writer.members.filter(m => m.ok);
+    const writerLeader = writerUp.find(m => m.role === "leader") || writerUp[0];
+    const global = writerUp.length ? Math.max(...writerUp.map(m => m.global ?? 0)) : null;
+    for (const region of account.regions) {
+      const group = regions[region];
+      const key = `${row.partition}/${region}`;
+      group.lag = region === account.writeRegion || writer.lsn == null || group.lsn == null ? 0 : Math.max(0, writer.lsn - group.lsn);
+      group.ack = region === account.writeRegion ? null : writerLeader?.acks?.[region] ?? null;
+      if (group.lag > 0) state.lagSince[key] ??= now; else delete state.lagSince[key];
+      group.lagging = group.lag > 0 && now - state.lagSince[key] >= 3000;
+      group.health = group.leader == null || group.reachable < majority() ? "bad"
+        : group.reachable < account.members || group.candidates > 0 || group.lagging ? "warn" : "ok";
+    }
+    return { partition: row.partition, regions, writerLsn: writer.lsn, global };
+  });
+}
+
+/** Members whose process answers for no partition at all: down, paused or cut off. */
+function memberStates() {
+  const account = state.account, out = [];
+  for (const region of account.regions) for (let m = 1; m <= account.members; m++) {
+    const replies = state.groups ? state.groups.map(g => g.regions[region].members.find(x => x.member === m)) : [];
+    const answering = replies.filter(r => r && r.ok).length;
+    const leads = state.groups ? state.groups.filter(g => g.regions[region].leader === m).map(g => g.partition) : [];
+    out.push({ region, member: m, answering, total: replies.length, leads, process: processOf(region, m),
+      lastSeen: state.lastSeen[`${region}/${m}`] });
+  }
+  return out;
+}
+
+function problems() {
+  if (!state.groups) return [];
+  const list = [], account = state.account;
+  const noLeader = [], lagging = [], electing = [];
+  for (const g of state.groups) for (const region of account.regions) {
+    const group = g.regions[region];
+    const name = `p${g.partition} · ${region}`;
+    if (group.leader == null) noLeader.push({ target: g.partition, text: name, writer: region === account.writeRegion,
+      detail: (group.reachable < majority() ? `応答するメンバーが ${group.reachable}/${account.members} 台で、過半数（${majority()} 台）に届きません` : "選挙中です")
+        + (region === account.writeRegion ? "。このパーティションへの書き込みは止まっています" : "。このリージョンへの複製は止まっています") });
+    else if (group.candidates > 0) electing.push({ target: g.partition, text: name, detail: `${group.candidates} 台が候補（選挙を開始）になっています` });
+    if (group.lagging) lagging.push({ target: g.partition, text: name,
+      detail: `書き込みリージョンより ${group.lag} 件遅れています${group.ack != null ? `（書き込みリージョンへの ack は LSN ${group.ack}）` : ""}` });
+  }
+  const silent = memberStates().filter(m => m.answering === 0).map(m => ({ target: null, text: `${m.region} · n${m.member}`,
+    detail: (m.process === "stopped" ? "プロセスは停止しています" : m.process === "paused" ? "プロセスは一時停止（SIGSTOP）中です" : "応答がありません")
+      + (m.lastSeen ? `。最後の応答は ${ago(Date.now() - m.lastSeen)}` : "") }));
+  if (noLeader.length) list.push({ level: "bad", title: "リーダーのないグループ", help: "書き込みリージョンなら書き込みが、読み取りリージョンなら change feed の取り込みが止まります。どちらも Strong・Bounded の読み取りはできません。", items: noLeader });
+  if (silent.length) list.push({ level: account.members === 1 ? "bad" : "warn", title: "応答のないメンバー", help: "停止・一時停止・通信断のどれかです。過半数が残っていれば、グループは動き続けます。", items: silent });
+  if (electing.length) list.push({ level: "warn", title: "選挙中のメンバー", help: "リーダーの応答が途絶えると、フォロワーが候補になって選挙を始めます。", items: electing });
+  if (lagging.length) list.push({ level: "warn", title: "遅れているリージョン", help: "3 秒以上、書き込みリージョンの LSN に追いついていないグループです。", items: lagging });
+  return list;
+}
+
+// ---------- events: what changed between two polls ----------
+function addEvent(level, text, detail) {
+  state.events.unshift({ at: Date.now(), level, text, detail });
+  state.events.length = Math.min(state.events.length, 300);
+  if (level === "bad" || level === "warn") toast(level, text, detail);
+}
+
+function detectEvents(before, after) {
+  if (!before) return;
+  for (const g of after) {
+    const old = before.find(x => x.partition === g.partition);
+    if (!old) continue;
+    for (const region of state.account.regions) {
+      const a = old.regions[region], b = g.regions[region], name = `p${g.partition} ${region}`;
+      if (a.leader !== b.leader) {
+        if (b.leader == null) addEvent("bad", `${name}: リーダーがいなくなりました`, "選挙中か、過半数のメンバーが応答していません");
+        else if (a.leader == null) addEvent("ok", `${name}: n${b.leader} がリーダーになりました`, `term ${b.term}`);
+        else addEvent("warn", `${name}: リーダーが n${a.leader} から n${b.leader} に交代しました`, `term ${a.term} → ${b.term}`);
+        for (const m of b.members) state.flash[`${g.partition}/${region}/${m.member}`] = Date.now() + 2000;
+      }
+      if (!a.lagging && b.lagging) addEvent("warn", `${name}: ${b.lag} 件遅れています`, "change feed の取り込みが追いついていません");
+      if (a.lagging && !b.lagging && b.lag === 0) addEvent("ok", `${name}: 書き込みリージョンに追いつきました`);
+    }
+  }
+}
+let previousSilent = null;
+function detectMembers() {
+  const silent = new Set(memberStates().filter(m => m.answering === 0).map(m => `${m.region}/${m.member}`));
+  if (previousSilent) {
+    for (const key of silent) if (!previousSilent.has(key)) addEvent("bad", `${key.replace("/", " n")} が応答しなくなりました`);
+    for (const key of previousSilent) if (!silent.has(key)) addEvent("ok", `${key.replace("/", " n")} の応答が戻りました`);
+  }
+  previousSilent = silent;
+}
+
+// ---------- polling ----------
+let pollTimer = null;
+async function poll() {
+  clearTimeout(pollTimer);
+  try {
+    if (state.account.control) state.processes = await api("/api/processes").catch(() => state.processes);
+    const rows = await api("/api/status");
+    const before = state.groups;
+    state.status = rows; state.statusAt = Date.now(); state.statusError = null;
+    state.groups = derive(rows);
+    detectEvents(before, state.groups);
+    detectMembers();
+  } catch (error) {
+    state.statusError = error.message;
+  }
+  refresh();
+  if (document.getElementById("auto").checked) pollTimer = setTimeout(poll, 1000);
+}
+document.getElementById("auto").addEventListener("change", e => { if (e.target.checked) poll(); else clearTimeout(pollTimer); });
+
+async function refreshCounts() {
+  for (const container of Object.keys(state.account.containers)) {
+    try {
+      const reply = await execute("query", { container, query: "SELECT VALUE COUNT(1) FROM c", consistency: "eventual" }, { log: false });
+      state.counts[container] = reply.result.items[0];
+    } catch { /* the next refresh tries again */ }
+  }
+}
+
+// ---------- toasts, dialogs, drawer ----------
+function toast(level, text, detail) {
+  const el = h("div", { class: `toast ${level}`, role: "status" }, h("div", {}, text), detail && h("div", { class: "sub" }, detail));
+  const box = document.getElementById("toasts");
+  box.prepend(el);
+  while (box.children.length > 3) box.lastChild.remove();
+  setTimeout(() => el.remove(), level === "bad" ? 9000 : 5000);
+}
+
+function dialog({ title, body, confirm, danger, cancel = "キャンセル" }) {
+  return new Promise(resolve => {
+    const close = value => { backdrop.remove(); document.removeEventListener("keydown", onKey); resolve(value); };
+    const onKey = e => { if (e.key === "Escape") close(false); };
+    const ok = h("button", { class: `btn ${danger ? "danger solid" : "primary"}`, onclick: () => close(true) }, confirm);
+    const backdrop = h("div", { class: "backdrop", onclick: e => { if (e.target === backdrop) close(false); } },
+      h("div", { class: "dialog", role: "dialog", "aria-modal": "true" }, h("h2", {}, title), h("div", { class: "body" }, body),
+        h("div", { class: "foot" }, h("button", { class: "btn", onclick: () => close(false) }, cancel), ok)));
+    document.body.append(backdrop);
+    document.addEventListener("keydown", onKey);
+    ok.focus();
+  });
+}
+
+let drawer = null;
+async function openDrawer(build) {
+  if (drawer && !(await drawer.leave())) return false;
+  closeDrawer();
+  drawer = build();
+  document.body.append(drawer.el);
+  return true;
+}
+function closeDrawer() { drawer?.el.remove(); drawer = null; }
+document.addEventListener("keydown", async e => { if (e.key === "Escape" && drawer && !document.querySelector(".backdrop") && await drawer.leave()) closeDrawer(); });
+
+// ---------- shell: context bar, navigation, banner ----------
+const PAGES = {};
+const NAV = [
+  ["監視", [["overview", "概要"], ["partitions", "パーティション"], ["problems", "問題"]]],
+  ["データ", [["data", "データ"], ["query", "クエリ"], ["feed", "Change feed"], ["requests", "リクエスト履歴"]]],
+];
+
+function renderNav() {
+  const nav = document.getElementById("nav");
+  fill(nav, ...NAV.flatMap(([section, items]) => [h("div", { class: "nav-section" }, section),
+    ...items.map(([id, label]) => h("button", { class: "nav-item", "data-page": id, onclick: () => go(id) }, icon(id), h("span", {}, label),
+      h("span", { class: "count", hidden: true })))]),
+    accountBox());
+  updateNav();
+}
+function accountBox() {
+  const a = state.account;
+  return h("div", { class: "account-box" },
+    h("div", {}, "構成 ", h("b", {}, a.members === 1 && a.regions.length === 1 ? "standalone" : a.regions.length === 1 ? "single region" : "multi region")),
+    h("div", {}, `${a.partitions} パーティション × ${a.regions.length} リージョン × ${a.members} メンバー`),
+    h("div", {}, "既定の整合性 ", h("b", {}, LEVEL_NAMES[a.consistency])),
+    h("div", {}, "書き込みリージョン ", h("b", {}, a.writeRegion)));
+}
+function updateNav() {
+  for (const button of document.querySelectorAll(".nav-item")) {
+    button.classList.toggle("active", button.dataset.page === state.page);
+    const count = button.querySelector(".count");
+    if (button.dataset.page === "problems") {
+      const list = problems(), n = list.reduce((sum, p) => sum + p.items.length, 0);
+      count.hidden = n === 0; count.textContent = n; count.classList.toggle("warn", !list.some(p => p.level === "bad"));
+    }
+    if (button.dataset.page === "requests") {
+      const failed = state.requests.filter(r => r.status !== "ok").length;
+      count.hidden = true; void failed;
+    }
+  }
+}
+
+function saveCtx() { localStorage.setItem("kotoy.console", JSON.stringify({ ctx: state.ctx })); }
+
+function renderContext() {
+  const a = state.account, ctx = state.ctx;
+  const region = h("select", { "aria-label": "リージョン", onchange: e => { ctx.region = e.target.value; saveCtx(); renderContext(); PAGES[state.page].context?.(); } },
+    a.regions.map(r => h("option", { value: r, selected: r === ctx.region }, regionLabel(r))));
+  const level = h("select", { "aria-label": "整合性レベル", onchange: e => { ctx.consistency = e.target.value; saveCtx(); renderContext(); } },
+    a.levels.slice().reverse().map(l => h("option", { value: l, selected: l === ctx.consistency }, LEVEL_NAMES[l] + (l === a.consistency ? "（既定）" : ""))));
+  const memberAllowed = ["prefix", "eventual"].includes(ctx.consistency) && a.members > 1;
+  const member = h("select", { "aria-label": "読むメンバー", disabled: !memberAllowed, title: "Consistent prefix と Eventual では、読むメンバーを選べます",
+    onchange: e => { ctx.member = e.target.value; saveCtx(); } },
+    h("option", { value: "" }, "自動"), Array.from({ length: a.members }, (_, i) => h("option", { value: i + 1, selected: String(i + 1) === ctx.member }, `n${i + 1}`)));
+  const token = state.sessions[ctx.region] || {};
+  const tokenText = Object.keys(token).length ? Object.entries(token).map(([p, lsn]) => `p${p}:${lsn}`).join(" ") : "なし";
+  const session = h("button", { class: "chip-button", title: "セッショントークン", onclick: e => sessionPopover(e.currentTarget) },
+    h("span", { class: "muted" }, "セッション"), h("span", { class: "mono" }, tokenText));
+  fill(document.getElementById("context"), 
+    h("label", { class: "field" }, h("span", {}, "リージョン"), region),
+    h("label", { class: "field" }, h("span", {}, "整合性"), level, ctx.consistency !== a.consistency && h("span", { class: "override" }, "上書き中")),
+    h("label", { class: "field" }, h("span", {}, "読むメンバー"), member),
+    session);
+}
+
+function sessionPopover(anchor) {
+  document.querySelector(".popover")?.remove();
+  const rect = anchor.getBoundingClientRect();
+  const token = state.sessions[state.ctx.region] || {};
+  const pop = h("div", { class: "popover", style: `top:${rect.bottom + 8}px; left:${Math.max(8, rect.left - 120)}px` },
+    h("div", { style: "font-weight:600; margin-bottom:6px" }, `${state.ctx.region} のセッショントークン`),
+    h("p", { class: "hint", style: "margin:0 0 8px" }, "このリージョンのゲートウェイが見た最大の LSN（パーティションごと）です。Session の読み取りは、この LSN 以上を持つメンバーから読みます。コンソールのタブはリージョンごとに 1 つのセッションを共有します。"),
+    Object.keys(token).length ? h("table", {}, h("tbody", {}, Object.entries(token).map(([p, lsn]) => h("tr", {}, h("td", {}, `p${p}`), h("td", { class: "num mono" }, lsn)))))
+      : h("p", { class: "hint" }, "まだ何も読み書きしていません。"),
+    h("div", { style: "display:flex; gap:8px; margin-top:10px" },
+      h("button", { class: "btn small", onclick: async () => { await execute("clear_session", {}, { log: false }); pop.remove(); toast("info", "セッショントークンをクリアしました", "Session の読み取りが、自分の書き込みを待たなくなります"); } }, "クリア"),
+      h("button", { class: "btn small ghost", onclick: () => pop.remove() }, "閉じる")));
+  document.body.append(pop);
+  setTimeout(() => document.addEventListener("click", function off(e) { if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener("click", off); } }), 0);
+}
+
+function renderFreshness() {
+  const el = document.getElementById("freshness");
+  if (state.statusError) fill(el, h("span", { class: "dot bad" }), "コンソールのサーバーに接続できません");
+  else if (!state.statusAt) fill(el, h("span", { class: "dot" }), "読み込み中…");
+  else {
+    const list = problems(), level = list.some(p => p.level === "bad") ? "bad" : list.length ? "warn" : "ok";
+    fill(el, h("span", { class: `dot ${level}` }), level === "ok" ? "正常" : level === "bad" ? "障害あり" : "注意", h("span", { class: "faint" }, `· 更新 ${ago(Date.now() - state.statusAt)}`));
+  }
+}
+setInterval(renderFreshness, 500);
+
+function renderBanner() {
+  const el = document.getElementById("banner");
+  if (state.statusError) {
+    fill(el, h("div", { class: "banner bad" }, h("span", { class: "dot bad", style: "margin-top:6px" }),
+      h("div", {}, h("b", {}, "コンソールのサーバーから状態を取得できません。"), " ",
+        state.statusAt ? `最後に取得した状態（${ago(Date.now() - state.statusAt)}）を表示しています。` : "", h("div", { class: "hint" }, state.statusError))));
+  } else fill(el);
+}
+
+function go(page) {
+  if (!PAGES[page]) page = "overview";
+  state.page = page;
+  if (location.hash !== `#${page}`) history.replaceState(null, "", `#${page}`);
+  document.querySelector(".popover")?.remove();
+  const root = document.getElementById("page");
+  fill(root);
+  PAGES[page].mount(root);
+  refresh();
+}
+window.addEventListener("hashchange", () => go(location.hash.slice(1)));
+
+function refresh() {
+  renderBanner(); renderFreshness(); updateNav();
+  if (state.account) PAGES[state.page].update?.();
+}
+
+function pageHead(title, description, ...actions) {
+  return h("div", { class: "page-head" }, h("div", {}, h("h1", {}, title), description && h("p", {}, description)),
+    actions.length ? h("div", { class: "actions" }, actions) : null);
+}
+
+// ---------- shared pieces ----------
+function healthBadge(level) {
+  return h("span", { class: `badge ${level}` }, level === "ok" ? "正常" : level === "warn" ? "注意" : "停止");
+}
+
+function memberAction(region, member, action) {
+  const verbs = { stop: "停止", start: "起動", pause: "一時停止", resume: "再開" };
+  return h("button", { class: `btn small ${action === "stop" ? "danger" : ""}`, onclick: e => { e.stopPropagation(); act(region, member, action); } }, verbs[action]);
+}
+
+function actionsFor(state_) {
+  return state_ === "running" ? ["pause", "stop"] : state_ === "paused" ? ["resume", "stop"] : state_ === "stopped" ? ["start"] : [];
+}
+
+/** What stopping or pausing a member does to each group it belongs to, before the user confirms. */
+function impact(region, member) {
+  const a = state.account, lines = [];
+  for (const g of state.groups || []) {
+    const group = g.regions[region];
+    const up = group.members.filter(m => m.ok && m.process !== "paused" && m.process !== "stopped");
+    const before = up.length;
+    const after = before - (up.some(m => m.member === member) ? 1 : 0);
+    const leader = group.leader === member ? "。このメンバーがリーダーなので、残りのメンバーで選挙が起きます" : "";
+    lines.push(after >= majority()
+      ? `p${g.partition}: 応答できるメンバーが ${before} → ${after} 台。過半数（${majority()} 台）は残ります${leader}`
+      : `p${g.partition}: 応答できるメンバーが ${after} 台になり、過半数（${majority()} 台）を失います。${region === a.writeRegion ? "書き込みと Strong・Bounded の読み取りが止まります" : "このリージョンへの複製が止まります"}`);
+  }
+  return lines;
+}
+
+async function act(region, member, action) {
+  const verbs = { stop: "停止", start: "起動", pause: "一時停止", resume: "再開" };
+  if (action === "stop" || action === "pause") {
+    const confirmed = await dialog({
+      title: `${region} n${member} を${verbs[action]}しますか`,
+      body: [h("div", {}, action === "stop" ? "プロセスを強制終了します（クラッシュと同じ）。データは残り、「起動」で続きから再開します。"
+        : "SIGSTOP でプロセスを凍結します。長い GC 停止や通信断に近い状態です。ソケットは開いたまま、何も応答しなくなります。"),
+        h("div", { style: "font-weight:600; margin-top:6px" }, "全パーティションへの影響"), h("ul", {}, impact(region, member).map(line => h("li", {}, line)))],
+      confirm: verbs[action] + "する", danger: action === "stop" });
+    if (!confirmed) return;
+  }
+  try {
+    state.processes = await api("/api/processes", { region, member, action });
+    addEvent(action === "stop" ? "warn" : "info", `${region} n${member} を${verbs[action]}しました`, "コンソールからの操作");
+    poll();
+  } catch (error) { toast("bad", `${region} n${member} を${verbs[action]}できませんでした`, error.message); }
+}
+
+function memberRow(m) {
+  const silent = m.answering === 0;
+  const proc = m.process;
+  const cls = proc === "stopped" || (silent && proc !== "paused") ? "down" : proc === "paused" ? "paused" : "";
+  const status = proc === "stopped" ? "停止中" : proc === "paused" ? "一時停止中" : silent ? `応答なし${m.lastSeen ? `（最後の応答 ${ago(Date.now() - m.lastSeen)}）` : ""}`
+    : m.answering < m.total ? `${m.answering}/${m.total} パーティションが応答` : "稼働中";
+  return h("div", { class: `member ${cls}` },
+    h("span", { class: "name" }, `n${m.member}`),
+    h("div", {}, h("div", { class: "state" }, h("span", { class: `dot ${cls === "down" ? "bad" : cls === "paused" ? "warn" : "ok"}` }), " ", status),
+      m.leads.length ? h("div", { class: "hint" }, `リーダー: ${m.leads.map(p => `p${p}`).join(", ")}`) : null),
+    h("div", { class: "ops" }, actionsFor(proc).map(action => memberAction(m.region, m.member, action))));
+}
+
+// ---------- overview ----------
+PAGES.overview = {
+  mount(root) {
+    this.root = root;
+    root.append(pageHead("概要", "アカウント全体の健全性、リージョンとメンバー、最近の出来事。"));
+    this.kpis = h("div", { class: "grid kpis" });
+    this.regions = h("div", { class: "grid regions" });
+    this.matrix = h("div", { class: "table-wrap" });
+    this.events = h("div", {});
+    root.append(this.kpis,
+      h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "リージョンとメンバー"),
+        h("span", { class: "hint" }, state.account.control ? "停止・一時停止を試すと、リーダーの交代や遅れを観察できます" : "メンバーの停止・起動は、コンソールを起動したスクリプト（examples/console.py）から行います")),
+        h("div", { class: "card-body" }, this.regions)),
+      h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Raft グループ"), h("span", { class: "hint" }, "パーティション × リージョン。クリックすると詳細を開きます")),
+        h("div", { class: "card-body" }, this.matrix)),
+      h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "最近の出来事"), h("span", { class: "hint" }, "状態の変化を 1 秒ごとの比較で検出しています")),
+        h("div", { class: "card-body" }, this.events)));
+    refreshCounts().then(() => this.update());
+  },
+  update() {
+    if (!state.groups) return;
+    const a = state.account, list = problems();
+    const count = title => list.find(p => p.title === title)?.items.length || 0;
+    const kpi = (label, value, note, level, page) => h(page ? "button" : "div", { class: `kpi ${value > 0 ? level : ""}`, onclick: page ? () => go(page) : null },
+      h("div", { class: "label" }, label), h("div", { class: "value" }, value), h("div", { class: "note" }, note));
+    const groupCount = state.groups.length * a.regions.length;
+    const healthy = state.groups.reduce((n, g) => n + a.regions.filter(r => g.regions[r].health === "ok").length, 0);
+    const items = Object.values(state.counts).reduce((s, n) => s + (n || 0), 0);
+    fill(this.kpis, 
+      kpi("リーダーのないグループ", count("リーダーのないグループ"), leaderlessNote(list), "bad", "problems"),
+      kpi("応答のないメンバー", count("応答のないメンバー"), "停止・一時停止・通信断", "warn", "problems"),
+      kpi("遅れているリージョン", count("遅れているリージョン"), "3 秒以上続く遅れ", "warn", "problems"),
+      h("div", { class: "kpi" }, h("div", { class: "label" }, "正常なグループ"), h("div", { class: "value" }, `${healthy}/${groupCount}`), h("div", { class: "note" }, `${a.partitions} パーティション × ${a.regions.length} リージョン`)),
+      h("div", { class: "kpi" }, h("div", { class: "label" }, "アイテム"), h("div", { class: "value" }, items.toLocaleString()), h("div", { class: "note" }, Object.entries(state.counts).map(([c, n]) => `${c}: ${n}`).join(" · ") || "—")));
+    const members = memberStates();
+    fill(this.regions, ...a.regions.map(region => {
+      const groups = state.groups.map(g => g.regions[region]);
+      const lag = Math.max(0, ...groups.map(g => g.lag));
+      const rtt = region === a.writeRegion ? null : a.rttMs[`${a.writeRegion}/${region}`] ?? a.rttMs[`${region}/${a.writeRegion}`] ?? 0;
+      return h("div", { class: "card region-card" },
+        h("div", { class: "card-head" }, h("h2", {}, region),
+          region === a.writeRegion ? h("span", { class: "badge accent" }, "書き込み") : h("span", { class: "badge" }, "読み取り"),
+          h("span", { class: "right hint" }, region === a.writeRegion ? `LSN ${groups.some(g => g.lsn != null) ? Math.max(...groups.map(g => g.lsn ?? 0)) : "?"}` : `遅れ ${lag} 件 · RTT ${rtt} ms`)),
+        h("div", { class: "card-body members" }, members.filter(m => m.region === region).map(memberRow)));
+    }));
+    fill(this.matrix, h("table", { class: "matrix" },
+      h("thead", {}, h("tr", {}, h("th", {}, "パーティション"), a.regions.map(r => h("th", {}, regionLabel(r))), h("th", {}, "global LSN"))),
+      h("tbody", {}, state.groups.map(g => h("tr", {}, h("th", {}, `p${g.partition}`),
+        a.regions.map(region => {
+          const group = g.regions[region];
+          return h("td", { class: "cell" }, h("button", { class: `group ${group.health}`, onclick: () => { go("partitions"); setTimeout(() => document.getElementById(`p${g.partition}`)?.scrollIntoView({ behavior: "smooth" }), 50); } },
+            h("div", { class: "line1" }, group.leader ? `リーダー n${group.leader}` : "リーダーなし", healthBadge(group.health)),
+            h("div", { class: "line2" }, `LSN ${group.lsn ?? "?"} · term ${group.term ?? "?"}${region !== a.writeRegion ? ` · 遅れ ${group.lag}` : ""} · ${group.reachable}/${a.members} 応答`)));
+        }), h("td", { class: "mono" }, g.global ?? "?"))))));
+    fill(this.events, eventList(20));
+  },
+};
+
+function leaderlessNote(list) {
+  const items = list.find(p => p.title === "リーダーのないグループ")?.items || [];
+  if (!items.length) return "0 なら正常";
+  return items.some(i => i.writer) ? "書き込みが止まっています" : "複製が止まっています";
+}
+
+function eventList(limit) {
+  if (!state.events.length) return h("div", { class: "empty" }, h("b", {}, "まだ出来事はありません"), "メンバーを停止すると、リーダーの交代や遅れがここに記録されます。");
+  return h("ul", { class: "events" }, state.events.slice(0, limit).map(e => h("li", {},
+    h("time", {}, fmtTime(e.at)), h("span", { class: `dot ${e.level === "ok" ? "ok" : e.level === "bad" ? "bad" : e.level === "warn" ? "warn" : ""}`, style: "margin-top:6px" }),
+    h("div", {}, h("div", {}, e.text), e.detail && h("div", { class: "detail" }, e.detail)))));
+}
+
+// ---------- partitions (replication detail) ----------
+PAGES.partitions = {
+  mount(root) {
+    root.append(pageHead("パーティション", "物理パーティションごとの Raft グループの詳細。列はメンバー、行は項目です。リーダーと値が違うセルを黄色で示します。"));
+    this.body = h("div", {});
+    root.append(this.body, h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "用語")),
+      h("div", { class: "card-body" }, h("dl", { class: "legend" },
+        h("dt", {}, "LSN"), h("dd", {}, "パーティション内の書き込みの通し番号。書き込みリージョンが採番し、他のリージョンは同じ番号で取り込みます。"),
+        h("dt", {}, "applied / commit"), h("dd", {}, "Raft ログの適用位置と確定位置。ログには LSN を増やさない命令（ログ経由の読み取り、ack など）も載るので、LSN より大きくなります。"),
+        h("dt", {}, "global"), h("dd", {}, "全リージョンが適用済みの LSN。Strong の書き込みは、ここに届くまで待ちます。"),
+        h("dt", {}, "ack"), h("dd", {}, "他のリージョンが「ここまで適用した」と書き込みリージョンに報告した LSN。"),
+        h("dt", {}, "term"), h("dd", {}, "Raft の任期。リーダーが交代するたびに増えます。グループが違えば比べられません。")))));
+  },
+  update() {
+    if (!state.groups) return;
+    const a = state.account;
+    fill(this.body, ...state.groups.map(g => {
+      const head = h("tr", {}, h("th", { class: "rowhead" }, ""), a.regions.map(region => {
+        const group = g.regions[region];
+        return h("th", { class: "region-head", colspan: a.members },
+          h("div", {}, regionLabel(region), " ", healthBadge(group.health)),
+          h("div", { class: "hint", style: "font-weight:400" }, region === a.writeRegion ? `LSN ${group.lsn ?? "?"}` : `遅れ ${group.lag} 件 · ack ${group.ack ?? "?"}`,
+            region !== a.writeRegion && a.consistency === "bounded" ? h("div", { class: "lagbar", title: `上限 ${a.boundedStaleness.versions} 件` }, h("i", { style: `width:${Math.min(100, group.lag / a.boundedStaleness.versions * 100)}%` })) : null));
+      }));
+      const sub = h("tr", {}, h("th", { class: "rowhead" }, "メンバー"), a.regions.flatMap(region => g.regions[region].members.map((m, i) =>
+        h("th", { class: `member-head ${i === 0 ? "first" : ""}` }, `n${m.member}`))));
+      const row = (label, cell) => h("tr", {}, h("td", { class: "rowhead" }, label), a.regions.flatMap(region => {
+        const group = g.regions[region];
+        return group.members.map((m, i) => {
+          const [text, cls, title] = cell(m, group);
+          const flash = state.flash[`${g.partition}/${region}/${m.member}`] > Date.now() ? " flash" : "";
+          return h("td", { class: `${i === 0 ? "first " : ""}${cls || ""}${m.stale && cls !== "role none" ? " stale" : ""}${flash}`, title: title || null }, text);
+        });
+      }));
+      return h("div", { class: "card", id: `p${g.partition}` },
+        h("div", { class: "card-head" }, h("h2", {}, `パーティション ${g.partition}`),
+          h("span", { class: "badge" }, `書き込み LSN ${g.writerLsn ?? "?"}`), h("span", { class: "badge" }, `global ${g.global ?? "?"}`)),
+        h("div", { class: "table-wrap" }, h("table", { class: "report" }, h("thead", {}, head, sub), h("tbody", {},
+          row("プロセス", m => m.process ? [{ running: "稼働", paused: "一時停止", stopped: "停止" }[m.process], m.process === "running" ? "" : "diff"] : [m.ok ? "応答あり" : "—", m.ok ? "" : "diff"]),
+          row("Raft の役割", m => m.ok ? [ROLE_NAMES[m.role] || m.role, `role ${m.role}`] : ["応答なし", "role none", m.lastKnown ? "" : null]),
+          row("term", (m, gr) => [m.term ?? "—", m.ok && gr.term != null && m.term !== gr.term ? "diff" : ""]),
+          row("LSN", (m, gr) => { const d = m.ok && gr.leaderLsn != null ? m.lsn - gr.leaderLsn : 0; return [d ? `${m.lsn} (${d})` : m.lsn ?? "—", d ? "diff" : "", "このメンバーが適用した LSN"]; }),
+          row("applied", m => [m.applied ?? "—", m.ok && m.commit != null && m.applied < m.commit ? "diff" : "", "適用済みのログ位置"]),
+          row("commit", (m, gr) => [m.commit ?? "—", m.ok && gr.leaderCommit != null && m.commit !== gr.leaderCommit ? "diff" : "", "確定済みのログ位置"]),
+          row("global", m => [m.global ?? "—", ""]),
+          row("最後の応答", m => [m.ok ? "いま" : state.lastSeen[`${m.region}/${m.member}`] ? ago(Date.now() - state.lastSeen[`${m.region}/${m.member}`]) : "—", m.ok ? "" : "diff"]),
+        ))));
+    }));
+  },
+};
+
+// ---------- problems ----------
+PAGES.problems = {
+  mount(root) { root.append(pageHead("問題", "対応が必要な状態だけを並べます。何もなければ空です。")); this.body = h("div", {}); root.append(this.body); },
+  update() {
+    const list = problems();
+    if (!state.groups) return;
+    if (!list.length) {
+      fill(this.body, h("div", { class: "card" }, h("div", { class: "empty" }, h("b", {}, "問題はありません"),
+        state.account.control ? "「概要」でリーダーのメンバーを一時停止すると、選挙と交代を観察できます。" : "メンバーを停止すると、ここに表示されます。")));
+      return;
+    }
+    fill(this.body, ...list.map(p => h("div", { class: "card" },
+      h("div", { class: "card-head" }, h("span", { class: `dot ${p.level}` }), h("h2", {}, p.title), h("span", { class: "badge" }, `${p.items.length} 件`), h("span", { class: "hint" }, p.help)),
+      h("table", {}, h("tbody", {}, p.items.map(item => h("tr", { class: item.target != null ? "clickable" : "", onclick: item.target != null ? () => { go("partitions"); setTimeout(() => document.getElementById(`p${item.target}`)?.scrollIntoView(), 50); } : null },
+        h("td", { class: "mono", style: "width:180px" }, item.text), h("td", {}, item.detail))))))));
+  },
+};
+
+// ---------- data explorer ----------
+async function physicalPartition(container, partitionKey) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${container}\u0000${partitionKey}`)));
+  const hash = ((digest[0] << 24) >>> 0) + (digest[1] << 16) + (digest[2] << 8) + digest[3];
+  return Math.floor(hash * state.account.partitions / 2 ** 32);
+}
+function keyPath(container) { return state.account.containers[container].slice(1).split("/"); }
+function keyOf(container, doc) { let v = doc; for (const part of keyPath(container)) v = v == null ? undefined : v[part]; return v; }
+function keyExpr(container) { return "c." + keyPath(container).join("."); }
+
+const PAGE_SIZE = 25;
+PAGES.data = {
+  container: null, where: "", items: [], offset: 0, more: false, info: null, error: null,
+  mount(root) {
+    this.container ??= Object.keys(state.account.containers)[0];
+    root.append(pageHead("データ", "コンテナーのアイテムを一覧し、開いて編集します。操作は上部で選んだリージョンと整合性で行います。",
+      h("button", { class: "btn", onclick: () => this.load() }, "更新"),
+      h("button", { class: "btn primary", onclick: () => this.edit(null) }, "新しいアイテム")));
+    this.list = h("div", { class: "containers" });
+    this.filter = h("input", { type: "text", value: this.where, placeholder: `${keyExpr(this.container)} = "c1"`, "aria-label": "WHERE 句",
+      onkeydown: e => { if (e.key === "Enter") this.apply(); } });
+    this.meta = h("div", { class: "result-meta" });
+    this.table = h("div", {});
+    root.append(h("div", { class: "explorer" }, this.list,
+      h("div", { class: "card" },
+        h("div", { class: "card-head filter-bar" }, h("span", { class: "prefix" }, "SELECT * FROM c WHERE"), this.filter,
+          h("button", { class: "btn", onclick: () => this.apply() }, "絞り込む"),
+          h("button", { class: "btn ghost", onclick: () => { this.filter.value = ""; this.apply(); } }, "クリア")),
+        this.meta, this.table)));
+    this.renderList();
+    this.load();
+  },
+  context() { this.load(); },
+  renderList() {
+    fill(this.list, ...Object.entries(state.account.containers).map(([name, path]) =>
+      h("button", { class: `container-item ${name === this.container ? "active" : ""}`, onclick: () => { this.container = name; this.filter.value = ""; this.filter.placeholder = `${keyExpr(name)} = "c1"`; this.renderList(); this.apply(); } },
+        h("div", { class: "name" }, name), h("div", { class: "sub" }, `パーティションキー ${path}`),
+        h("div", { class: "sub" }, state.counts[name] != null ? `${state.counts[name]} 件` : ""))));
+  },
+  apply() { this.where = this.filter.value.trim(); this.load(); },
+  async load(more = false) {
+    if (!more) { this.offset = 0; this.items = []; }
+    const query = `SELECT * FROM c${this.where ? ` WHERE ${this.where}` : ""} OFFSET ${this.offset} LIMIT ${PAGE_SIZE}`;
+    this.error = null;
+    if (!more) { fill(this.meta, h("span", {}, "読み込み中…")); fill(this.table); }
+    try {
+      const reply = await execute("query", { container: this.container, query });
+      const rows = reply.result.items;
+      for (const doc of rows) doc.__partition = await physicalPartition(this.container, String(keyOf(this.container, doc)));
+      this.items = this.items.concat(rows);
+      this.offset += rows.length;
+      this.more = rows.length === PAGE_SIZE;
+      this.info = { reply, query };
+    } catch (error) { this.error = error.message; }
+    refreshCounts().then(() => this.renderList());
+    this.render();
+  },
+  render() {
+    const a = state.account;
+    if (this.error) { fill(this.meta); fill(this.table, h("div", { class: "error-box" }, this.error)); return; }
+    const info = this.info;
+    const asked = info ? Object.keys(info.reply.result.partitions) : [];
+    fill(this.meta, info ? [
+      h("span", {}, `${this.items.length} 件を表示`), state.counts[this.container] != null && !this.where ? h("span", {}, `（全 ${state.counts[this.container]} 件）`) : null,
+      h("span", { class: `badge ${asked.length === 1 && a.partitions > 1 ? "ok" : ""}` }, asked.length === 1 && a.partitions > 1 ? `p${asked[0]} だけを読みました` : `全 ${asked.length} パーティションを読みました`),
+      h("span", {}, `${info.reply.region} · ${LEVEL_NAMES[state.ctx.consistency]} · ${info.reply.elapsedMs.toFixed(1)} ms`)] : []);
+    if (!this.items.length) {
+      fill(this.table, h("div", { class: "empty" }, h("b", {}, this.where ? "条件に合うアイテムはありません" : "アイテムはまだありません"),
+        this.where ? "WHERE 句を変えるか、クリアしてください。" : "「新しいアイテム」から作成できます。examples/console.py のプロンプトで seed と打つと、サンプルの注文を書き込みます。"));
+      return;
+    }
+    const fields = [...new Set(this.items.flatMap(d => Object.keys(d)))].filter(k => !k.startsWith("_") && k !== "id" && k !== "__partition" && k !== keyPath(this.container)[0]);
+    fill(this.table, h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "id"), h("th", {}, a.containers[this.container]), h("th", {}, "物理"), h("th", { class: "num" }, "_lsn"), h("th", {}, "更新"), h("th", {}, "内容"))),
+      h("tbody", {}, this.items.map(doc => h("tr", { class: "clickable", onclick: () => this.edit(doc) },
+        h("td", { class: "mono" }, doc.id), h("td", { class: "mono" }, compact(keyOf(this.container, doc))), h("td", {}, h("span", { class: "badge" }, `p${doc.__partition}`)),
+        h("td", { class: "num mono" }, doc._lsn), h("td", { class: "faint" }, doc._ts ? fmtDate(doc._ts) : ""),
+        h("td", { class: "preview mono" }, fields.slice(0, 6).map(k => `${k}: ${compact(doc[k])}`).join(", ")))))),
+      this.more ? h("div", { style: "padding:12px 16px" }, h("button", { class: "btn", onclick: () => this.load(true) }, "さらに読み込む")) : null));
+  },
+  edit(doc) { openDrawer(() => itemEditor(this.container, doc, () => this.load())); },
+};
+
+/** The item editor: Cosmos Data Explorer style. Save buttons wake up only for a valid, changed document. */
+function itemEditor(container, doc, onChange) {
+  const isNew = !doc;
+  let current = doc ? stripLocal(doc) : null;
+  let readInfo = null;
+  const path = state.account.containers[container];
+  const template = () => { const d = { id: "" }; let target = d; const parts = keyPath(container); parts.forEach((p, i) => { if (i === parts.length - 1) target[p] = ""; else target = target[p] = {}; }); return d; };
+  let original = pretty(current ?? template());
+  const text = h("textarea", { spellcheck: "false", "aria-label": "アイテムの JSON", oninput: () => validate() }, original);
+  text.value = original;
+  const message = h("div", { class: "hint" });
+  const outcome = h("div", {});
+  const metaBox = h("dl", { class: "meta" });
+  const buttons = {};
+  let parsed = null;
+
+  function stripLocal(d) { const copy = { ...d }; delete copy.__partition; return copy; }
+  function renderMeta() {
+    if (isNew && !current) { fill(metaBox, h("dt", {}, "コンテナー"), h("dd", {}, container), h("dt", {}, "パーティションキー"), h("dd", { class: "mono" }, path)); return; }
+    const pk = keyOf(container, current);
+    fill(metaBox, 
+      h("dt", {}, "パーティションキー"), h("dd", { class: "mono" }, `${path} = ${compact(pk)}`),
+      h("dt", {}, "_lsn"), h("dd", { class: "mono" }, current._lsn ?? "—"),
+      h("dt", {}, "_ts"), h("dd", {}, current._ts ? fmtDate(current._ts) : "—"),
+      readInfo ? [h("dt", {}, "読み取り"), h("dd", {}, readInfo)] : null);
+    physicalPartition(container, String(pk)).then(p => metaBox.append(h("dt", {}, "物理パーティション"), h("dd", {}, `p${p}`)));
+  }
+  function validate() {
+    const dirty = text.value !== original;
+    try { parsed = JSON.parse(text.value); } catch (error) { parsed = null; message.className = "hint bad"; message.textContent = `JSON として正しくありません: ${error.message}`; }
+    if (parsed) {
+      if (typeof parsed !== "object" || Array.isArray(parsed)) { message.className = "hint bad"; message.textContent = "アイテムは JSON オブジェクトです"; parsed = null; }
+      else if (typeof parsed.id !== "string" || !parsed.id) { message.className = "hint bad"; message.textContent = "id（文字列）が必要です"; parsed = null; }
+      else if (typeof keyOf(container, parsed) !== "string" || !keyOf(container, parsed)) { message.className = "hint bad"; message.textContent = `パーティションキー ${path}（文字列）が必要です`; parsed = null; }
+      else if (!isNew && current && (parsed.id !== current.id || keyOf(container, parsed) !== keyOf(container, current))) {
+        message.className = "hint bad"; message.textContent = "id とパーティションキーは変えられません。別のアイテムとして作るには「新しいアイテム」を使います"; parsed = null;
+      } else { message.className = "hint"; message.textContent = dirty ? "未保存の変更があります" : isNew ? "id とパーティションキーを入れて作成します" : "変更はありません"; }
+    }
+    for (const [name, button] of Object.entries(buttons)) {
+      if (["replace", "upsert", "create"].includes(name)) button.disabled = !(parsed && (dirty || isNew));
+    }
+    return dirty;
+  }
+  async function save(op) {
+    const body = { ...parsed }; delete body._lsn; delete body._ts;
+    const args = { container, doc: body };
+    if (op === "replace") args.if_match = current._lsn;
+    fill(outcome, h("div", { class: "hint" }, "書き込み中…"));
+    for (const button of Object.values(buttons)) button.disabled = true;
+    try {
+      const reply = await execute(op, args);
+      const result = reply.result;
+      if (result.status !== "ok") {
+        fill(outcome, h("div", { class: "error-box", style: "margin:0" }, explainRejection(result.status, current),
+          result.status === "precondition_failed" ? h("div", { style: "margin-top:8px" }, h("button", { class: "btn small", onclick: () => reread() }, "読み直す")) : null));
+        return;
+      }
+      current = result.items[0];
+      original = pretty(current); text.value = original; readInfo = null;
+      toast("ok", `${{ create: "作成", upsert: "upsert", replace: "置き換え" }[op]}しました（LSN ${result.lsn}）`, `${container} / ${current.id}`);
+      fill(outcome); becomeExisting(); renderMeta(); onChange();
+    } catch (error) { fill(outcome, h("div", { class: "error-box", style: "margin:0" }, error.message)); }
+    finally { validate(); }
+  }
+  async function reread() {
+    if (text.value !== original && !(await dialog({ title: "変更を破棄して読み直しますか", body: "未保存の変更は失われます。", confirm: "読み直す" }))) return;
+    try {
+      const reply = await execute("read", { container, id: current.id, partition_key: keyOf(container, current) });
+      const r = reply.result;
+      readInfo = `${reply.region} · ${LEVEL_NAMES[state.ctx.consistency]} · n${r.member || "?"} · LSN ${r.lsn} の時点 · ${reply.elapsedMs.toFixed(1)} ms`;
+      if (!r.item) { fill(outcome, h("div", { class: "error-box", style: "margin:0" }, "このメンバーには、このアイテムがありません（削除済みか、まだ複製されていません）。")); renderMeta(); return; }
+      const before = current._lsn; current = r.item; original = pretty(current); text.value = original;
+      fill(outcome, h("div", { class: "success-box", style: "margin:0" }, before === current._lsn ? `同じ版（_lsn ${current._lsn}）でした` : `版が変わりました: _lsn ${before} → ${current._lsn}`));
+      renderMeta(); validate();
+    } catch (error) { fill(outcome, h("div", { class: "error-box", style: "margin:0" }, error.message)); }
+  }
+  async function remove() {
+    const ok = await dialog({ title: "アイテムを削除しますか", danger: true, confirm: "削除する",
+      body: [h("div", {}, h("span", { class: "mono" }, `${container} / ${current.id}`), `（${path} = ${compact(keyOf(container, current))}）を削除します。元に戻せません。`),
+        h("div", { class: "hint" }, `読んだ版（_lsn ${current._lsn}）から変わっていれば、削除せずに precondition_failed を返します。`)] });
+    if (!ok) return;
+    try {
+      const reply = await execute("delete", { container, id: current.id, partition_key: keyOf(container, current), if_match: current._lsn });
+      if (reply.result.status !== "ok") { fill(outcome, h("div", { class: "error-box", style: "margin:0" }, explainRejection(reply.result.status, current))); return; }
+      toast("ok", `削除しました（LSN ${reply.result.lsn}）`, `${container} / ${current.id}`);
+      closeDrawer(); onChange();
+    } catch (error) { fill(outcome, h("div", { class: "error-box", style: "margin:0" }, error.message)); }
+  }
+  const foot = h("div", { class: "drawer-foot" });
+  function becomeExisting() {
+    buttons.replace = h("button", { class: "btn primary", onclick: () => save("replace"), title: "読んだ版から変わっていなければ保存します（if_match）" }, "置き換え");
+    buttons.upsert = h("button", { class: "btn", onclick: () => save("upsert"), title: "版を確かめずに上書きします" }, "upsert（条件なし）");
+    delete buttons.create;
+    fill(foot, buttons.replace, buttons.upsert, h("button", { class: "btn", onclick: () => reread() }, "読み直す"),
+      h("button", { class: "btn danger", style: "margin-left:auto", onclick: () => remove() }, "削除"));
+    title.textContent = `アイテム ${current.id}`;
+  }
+  const title = h("h2", {}, isNew ? "新しいアイテム" : `アイテム ${doc.id}`);
+  if (isNew) {
+    buttons.create = h("button", { class: "btn primary", onclick: () => save("create") }, "作成");
+    buttons.upsert = h("button", { class: "btn", onclick: () => save("upsert") }, "upsert");
+    fill(foot, buttons.create, buttons.upsert);
+  } else becomeExisting();
+  const leave = async () => text.value === original || dialog({ title: "変更を破棄しますか", body: "このアイテムには未保存の変更があります。", confirm: "破棄する", danger: true });
+  const el = h("aside", { class: "drawer", "aria-label": "アイテムの編集" },
+    h("div", { class: "drawer-head" }, title, h("button", { class: "btn ghost", style: "margin-left:auto", onclick: async () => { if (await leave()) closeDrawer(); } }, "閉じる")),
+    h("div", { class: "drawer-body" }, metaBox, text, message, outcome,
+      h("div", { class: "hint" }, "書き込みは書き込みリージョンで確定します。", h("span", { class: "kbd" }, "Esc"), " で閉じます。")),
+    foot);
+  renderMeta(); validate();
+  return { el, leave };
+}
+
+function explainRejection(status, current) {
+  return {
+    precondition_failed: `保存できませんでした（precondition_failed）。読んだ版（_lsn ${current?._lsn}）のあとに、ほかの書き込みがありました。読み直してから判断してください。`,
+    conflict: "作成できませんでした（conflict）。同じパーティションキーに、同じ id のアイテムがあります。",
+    not_found: "対象のアイテムがありません（not_found）。削除されたか、id かパーティションキーが違います。",
+    throttled: "書き込みリージョンが拒否しました（throttled）。Bounded staleness の上限を超えて遅れているリージョンがあります。",
+    not_write_region: "書き込みリージョンではないグループが受け取りました（not_write_region）。",
+  }[status] || `書き込みが拒否されました: ${status}`;
+}
+
+// ---------- query ----------
+PAGES.query = {
+  container: null, view: "table", tab: "results", last: null, error: null,
+  mount(root) {
+    this.container ??= Object.keys(state.account.containers)[0];
+    const pk = () => keyExpr(this.container);
+    this.templates = () => [
+      ["パーティションキーで絞る（1 パーティションだけ読む）", `SELECT * FROM c WHERE ${pk()} = @pk`, { "@pk": "c1" }],
+      ["全件（全パーティションを読む）", "SELECT * FROM c", {}],
+      ["件数", "SELECT VALUE COUNT(1) FROM c", {}],
+      ["条件と射影", "SELECT c.id, c.total, c.status FROM c WHERE c.total > @min", { "@min": 50 }],
+      ["パーティションキーごとに集計（GROUP BY）", `SELECT ${pk()} AS key, COUNT(1) AS n, SUM(c.total) AS total FROM c GROUP BY ${pk()}`, {}],
+      ["上位 5 件（ORDER BY と TOP）", "SELECT TOP 5 c.id, c.total FROM c ORDER BY c.total DESC", {}],
+    ];
+    const [_, firstQuery, firstParams] = this.templates()[0];
+    this.editor = h("textarea", { class: "editor", spellcheck: "false", "aria-label": "SQL", onkeydown: e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); this.run(); } } });
+    this.editor.value = this.text ?? firstQuery;
+    this.params = h("textarea", { class: "editor", style: "min-height:70px", spellcheck: "false", "aria-label": "パラメーター" });
+    this.params.value = this.paramText ?? pretty(firstParams);
+    this.pk = h("input", { type: "text", placeholder: "なし（WHERE から判断）", value: this.pkText ?? "" });
+    const containerSelect = h("select", { onchange: e => { this.container = e.target.value; } },
+      Object.keys(state.account.containers).map(c => h("option", { value: c, selected: c === this.container }, c)));
+    const templateSelect = h("select", { onchange: e => { const t = this.templates()[e.target.value]; if (t) { this.editor.value = t[1]; this.params.value = pretty(t[2]); } e.target.value = ""; } },
+      h("option", { value: "" }, "例を挿入…"), this.templates().map(([label], i) => h("option", { value: i }, label)));
+    this.output = h("div", {});
+    root.append(pageHead("クエリ", "Cosmos DB 風の SQL で 1 つのコンテナーを検索します。WHERE は各パーティションで、並べ替えと集計はゲートウェイで評価します。"),
+      h("div", { class: "card" }, h("div", { class: "card-body query-grid" },
+        h("div", {}, this.editor, h("div", { style: "display:flex; gap:8px; margin-top:8px; align-items:center" },
+          h("button", { class: "btn primary", onclick: () => this.run() }, "実行"), h("span", { class: "kbd" }, "⌘/Ctrl + Enter"), h("span", { style: "margin-left:auto" }, templateSelect))),
+        h("div", { class: "query-side" }, h("label", {}, "コンテナー", containerSelect), h("label", {}, "パラメーター（JSON）", this.params),
+          h("label", {}, "partition_key（任意）", this.pk)))),
+      h("div", { class: "card" }, this.output));
+    this.render();
+  },
+  async run() {
+    this.text = this.editor.value; this.paramText = this.params.value; this.pkText = this.pk.value;
+    let parameters;
+    try { parameters = this.params.value.trim() ? JSON.parse(this.params.value) : {}; } catch (error) { this.error = `パラメーターが JSON として正しくありません: ${error.message}`; this.render(); return; }
+    this.error = null;
+    fill(this.output, h("div", { class: "empty" }, h("b", {}, "実行中…")));
+    try {
+      const reply = await execute("query", { container: this.container, query: this.editor.value, parameters, partition_key: this.pk.value.trim() || null });
+      this.last = { reply, consistency: state.ctx.consistency };
+    } catch (error) { this.error = error.message; this.last = null; }
+    this.render();
+  },
+  render() {
+    const tabs = h("div", { class: "tabs" }, [["results", "結果"], ["stats", "統計とルーティング"]].map(([id, label]) =>
+      h("button", { class: `tab ${this.tab === id ? "active" : ""}`, onclick: () => { this.tab = id; this.render(); } }, label)),
+      this.last && this.tab === "results" ? h("span", { style: "margin-left:auto; display:flex; gap:4px; align-items:center" },
+        [["table", "表"], ["json", "JSON"]].map(([id, label]) => h("button", { class: `btn small ${this.view === id ? "primary" : ""}`, onclick: () => { this.view = id; this.render(); } }, label))) : null);
+    if (this.error) { fill(this.output, tabs, h("div", { class: "error-box" }, this.error)); return; }
+    if (!this.last) { fill(this.output, tabs, h("div", { class: "empty" }, h("b", {}, "クエリを実行すると、結果がここに表示されます"),
+      "パーティションキーの等値条件があるクエリは 1 つのパーティションだけを読み、ないクエリは全パーティションを読みます。「統計とルーティング」で違いを確かめられます。")); return; }
+    const { reply, consistency } = this.last, result = reply.result, items = result.items;
+    let body;
+    if (this.tab === "results") {
+      if (!items.length) body = h("div", { class: "empty" }, h("b", {}, "結果は 0 件です"));
+      else if (this.view === "json") body = h("pre", { class: "json" }, pretty(items));
+      else {
+        const objects = items.every(v => v && typeof v === "object" && !Array.isArray(v));
+        const columns = objects ? [...new Set(items.slice(0, 100).flatMap(Object.keys))] : ["値"];
+        body = h("div", { class: "table-wrap", style: "max-height:560px" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", { class: "num", style: "width:48px" }, "#"), columns.map(c => h("th", {}, c)))),
+          h("tbody", {}, items.map((v, i) => h("tr", {}, h("td", { class: "num faint" }, i + 1), objects ? columns.map(c => h("td", { class: "mono" }, c in v ? compact(v[c]) : "")) : h("td", { class: "mono" }, compact(v)))))));
+      }
+    } else {
+      const asked = Object.entries(result.partitions);
+      const routed = result.partitionKey != null;
+      body = h("div", {}, h("div", { class: "grid stats" },
+        stat("返却件数", items.length), stat("所要時間", `${reply.elapsedMs.toFixed(1)} ms`),
+        stat("問い合わせたパーティション", `${asked.length} / ${state.account.partitions}`), stat("整合性", LEVEL_NAMES[consistency]), stat("リージョン", reply.region)),
+        h("div", { class: "card-body" }, h("div", { class: `banner ${routed ? "info" : "warn"}`, style: "margin:0 0 12px" },
+          routed ? `パーティションキー ${compact(result.partitionKey)} で絞り込めたので、それを持つ物理パーティション p${asked[0]?.[0]} の論理パーティションだけを読みました。`
+            : "パーティションキーで絞り込めないため、全ての物理パーティションで WHERE を評価し、ゲートウェイで結果をまとめました。アイテムが増えるほど遅くなります。"),
+          h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "物理パーティション"), h("th", { class: "num" }, "読んだ時点の LSN"), h("th", {}, "答えたメンバー"))),
+            h("tbody", {}, asked.map(([p, lsn]) => h("tr", {}, h("td", {}, `p${p}`), h("td", { class: "num mono" }, lsn), h("td", { class: "mono" }, result.members?.[p] ? `n${result.members[p]}` : "—"))))),
+          h("p", { class: "hint" }, "パーティションごとに、それぞれの LSN の時点を読みます。パーティションをまたいで同じ瞬間を読む保証はありません。")));
+    }
+    fill(this.output, tabs, body);
+  },
+};
+function stat(label, value) { return h("div", { class: "stat" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value)); }
+
+// ---------- change feed ----------
+PAGES.feed = {
+  partition: 0, region: null, data: null, error: null,
+  mount(root) {
+    this.region ??= state.account.writeRegion;
+    const selects = h("div", { style: "display:flex; gap:12px; align-items:center; flex-wrap:wrap" },
+      h("label", { class: "field" }, h("span", {}, "パーティション"), h("select", { onchange: e => { this.partition = Number(e.target.value); this.load(); } },
+        Array.from({ length: state.account.partitions }, (_, i) => h("option", { value: i, selected: i === this.partition }, `p${i}`)))),
+      h("label", { class: "field" }, h("span", {}, "リージョン"), h("select", { onchange: e => { this.region = e.target.value; this.load(); } },
+        state.account.regions.map(r => h("option", { value: r, selected: r === this.region }, regionLabel(r))))),
+      h("button", { class: "btn", onclick: () => this.load() }, "更新"));
+    this.info = h("div", { class: "result-meta" });
+    this.list = h("div", {});
+    root.append(pageHead("Change feed", "パーティションの書き込みを LSN 順に記録したログです。他のリージョンは、書き込みリージョンの feed をこの順で取り込みます。"),
+      h("div", { class: "card" }, h("div", { class: "card-head" }, selects), this.info, this.list));
+    this.load();
+    this.timer = setInterval(() => { if (state.page === "feed" && document.getElementById("auto").checked) this.load(); else clearInterval(this.timer); }, 2000);
+  },
+  async load() {
+    const key = `${this.partition}/${this.region}`;
+    if (key !== this.shown) { this.data = null; fill(this.info, h("span", {}, "読み込み中…")); fill(this.list); }
+    try {
+      const data = await api(`/api/feed?partition=${this.partition}&region=${encodeURIComponent(this.region)}&limit=50`);
+      if (key !== `${this.partition}/${this.region}`) return;
+      this.data = data; this.error = null;
+    } catch (error) { this.error = error.message; }
+    this.shown = key;
+    this.render();
+  },
+  render() {
+    if (this.error) { fill(this.info); fill(this.list, h("div", { class: "error-box" }, this.error)); return; }
+    const d = this.data; if (!d) return;
+    const writerLsn = state.groups?.[this.partition]?.writerLsn;
+    fill(this.info, h("span", {}, `${this.region} の n${d.member} から読みました`), h("span", { class: "badge" }, `LSN ${d.lsn}`), h("span", { class: "badge" }, `global ${d.global}`),
+      writerLsn != null && this.region !== state.account.writeRegion && writerLsn > d.lsn ? h("span", { class: "badge warn" }, `書き込みリージョンは LSN ${writerLsn}（${writerLsn - d.lsn} 件先）`) : null);
+    if (!d.entries.length) { fill(this.list, h("div", { class: "empty" }, h("b", {}, "このパーティションにはまだ書き込みがありません"),
+      writerLsn ? `${this.region} は LSN ${d.lsn} まで持っています（書き込みリージョンは LSN ${writerLsn}）。` : "書き込むと、ここに LSN 順に現れます。")); return; }
+    fill(this.list, ...d.entries.map(entry => h("div", { class: "feed-entry" },
+      h("div", {}, h("div", { class: "lsn" }, entry.lsn), h("div", { class: "hint" }, fmtTime(entry.ts)),
+        entry.lsn > d.global ? h("span", { class: "badge warn", title: "まだ全リージョンに届いていません" }, "global 未到達") : null),
+      h("div", { class: "writes" }, entry.writes.map(w => h("details", {},
+        h("summary", {}, h("span", { class: `badge ${w.doc ? "ok" : "bad"}` }, w.doc ? "書き込み" : "削除"), " ", h("span", { class: "mono" }, `${w.container} / ${w.partitionKey} / ${w.id}`)),
+        w.doc ? h("pre", { class: "json", style: "padding:6px 0" }, pretty(w.doc)) : null))))));
+  },
+};
+
+// ---------- request history ----------
+PAGES.requests = {
+  mount(root) {
+    root.append(pageHead("リクエスト履歴", "このコンソールから送った操作です。書き込みには request_id が付きます。同じ request_id で再送すると、二重には書き込まれず、初回の結果が返ります。"));
+    this.body = h("div", { class: "card" }); root.append(this.body); this.render();
+  },
+  update() { /* the list changes only when this console sends something */ },
+  render() {
+    if (!state.requests.length) { fill(this.body, h("div", { class: "empty" }, h("b", {}, "まだリクエストはありません"), "「データ」や「クエリ」で操作すると、ここに記録されます。")); return; }
+    const head = h("thead", {}, h("tr", {}, ["時刻", "リージョン", "操作", "対象", "結果", "ms", "request_id", ""].map(t => h("th", {}, t))));
+    const rows = state.requests.map(r => {
+      const actions = [h("button", { class: "btn small", onclick: () => openDrawer(() => requestDetail(r)) }, "詳細")];
+      if (WRITES.has(r.op)) actions.push(" ",
+        h("button", { class: "btn small", title: "同じ request_id で送り直します", onclick: () => resend(r, true) }, "同じ ID で再送"), " ",
+        h("button", { class: "btn small", title: "新しい request_id で、もう一度実行します", onclick: () => resend(r, false) }, "新しい ID で再実行"));
+      return h("tr", {},
+        h("td", { class: "mono" }, fmtTime(r.at)),
+        h("td", {}, r.region),
+        h("td", {}, h("span", { class: "badge" }, r.op), r.body.consistency ? h("div", { class: "hint" }, LEVEL_NAMES[r.body.consistency]) : null),
+        h("td", { class: "mono preview", style: "max-width:260px" }, target(r)),
+        h("td", {}, h("span", { class: `badge ${r.status === "ok" ? "ok" : "bad"}` }, r.status),
+          r.reply?.result?.lsn != null ? h("div", { class: "hint" }, `LSN ${r.reply.result.lsn}`) : null),
+        h("td", { class: "num mono" }, r.ms != null ? r.ms.toFixed(1) : ""),
+        h("td", { class: "mono" }, shortId(r.body.request_id)),
+        h("td", { style: "white-space:nowrap" }, actions));
+    });
+    fill(this.body, h("div", { class: "table-wrap" }, h("table", {}, head, h("tbody", {}, rows))));
+  },
+};
+function target(r) {
+  const b = r.body;
+  if (b.op === "query") return b.query;
+  if (b.doc) return `${b.container} / ${b.doc.id}`;
+  if (b.id) return `${b.container} / ${b.id}`;
+  return b.container || "";
+}
+async function resend(r, same) {
+  const { region, op, ...args } = r.body;
+  if (!same) delete args.request_id;
+  try {
+    const reply = await execute(op, args, { region });
+    const before = r.reply?.result?.lsn, after = reply.result.lsn;
+    if (same && reply.result.status === "ok") toast("ok", before === after ? `初回と同じ結果（LSN ${after}）が返りました` : `LSN ${after} が返りました`, before === after ? "二重には書き込まれていません" : "");
+    else toast(reply.result.status === "ok" ? "ok" : "warn", `${op}: ${reply.result.status}${after != null ? `（LSN ${after}）` : ""}`, same ? "" : "新しい request_id なので、もう一度書き込みました");
+  } catch (error) { toast("bad", "送れませんでした", error.message); }
+  PAGES.requests.render();
+}
+function requestDetail(r) {
+  const el = h("aside", { class: "drawer" },
+    h("div", { class: "drawer-head" }, h("h2", {}, `${r.op} · ${fmtTime(r.at)}`), h("button", { class: "btn ghost", style: "margin-left:auto", onclick: closeDrawer }, "閉じる")),
+    h("div", { class: "drawer-body" }, h("div", { class: "hint" }, "リクエスト"), h("pre", { class: "json card" }, pretty(r.body)),
+      h("div", { class: "hint" }, "応答"), h("pre", { class: "json card" }, r.error ? r.error : pretty(r.reply))));
+  return { el, leave: async () => true };
+}
+
+// ---------- start ----------
+(async function start() {
+  try { state.account = await api("/api/account"); }
+  catch (error) { fill(document.getElementById("page"), h("div", { class: "error-box" }, `アカウントの情報を読めません: ${error.message}`)); return; }
+  const a = state.account;
+  state.ctx.region = a.regions.includes(saved.ctx?.region) ? saved.ctx.region : a.writeRegion;
+  state.ctx.consistency = a.levels.includes(saved.ctx?.consistency) ? saved.ctx.consistency : a.consistency;
+  state.ctx.member = saved.ctx?.member && Number(saved.ctx.member) <= a.members ? saved.ctx.member : "";
+  renderNav(); renderContext();
+  for (const region of a.regions) execute("session", {}, { log: false, region }).catch(() => {});
+  addEvent("info", "コンソールに接続しました", `${a.regions.join(", ")} · ${a.partitions} パーティション · ${a.members} メンバー`);
+  go(location.hash.slice(1) || "overview");
+  poll();
+})();
+</script>
+</body>
+</html>

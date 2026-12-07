@@ -24,6 +24,10 @@ def stage():
 
         def source_link(match):
             source = (path.parent / match[1]).resolve()
+            if not source.is_file():
+                # Keep serving while a cited source is renamed or deleted; the link stays broken until fixed.
+                print(f"{path.relative_to(ROOT)}: missing source {match[1]}", file=sys.stderr)
+                return match[0]
             asset = INPUT / "source" / (source.relative_to(ROOT).as_posix() + ".txt")
             files[asset] = source.read_bytes()
             watch_dirs.add(source.parent)

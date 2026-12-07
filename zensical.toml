@@ -6,25 +6,33 @@ site_dir = "build/docs"
 dev_addr = "127.0.0.1:50088"
 nav = [
   { "はじめに" = "README.md" },
+  { "基本の概念" = "concepts.md" },
   { "利用ガイド" = [
-    { "最初のテーブルを作る" = "guides/README.md" },
-    { "単一ノードと Python" = "guides/single-node.md" },
-    { "Kotlin クライアント" = "guides/kotlin-client.md" },
-    { "コンソールと単一 Raft グループ" = "guides/cluster.md" },
-    { "複数グループと範囲分割" = "guides/ranges.md" },
+    { "構成を選んで起動する" = "guides/README.md" },
+    { "Python から読み書きする" = "guides/python.md" },
+    { "SQL クエリ" = "guides/sql.md" },
+    { "Web コンソール" = "guides/console.md" },
+    { "プロセスを手で起動する" = "guides/manual.md" },
+    { "Jepsen 風に整合性を検査する" = "guides/jepsen.md" },
+  ] },
+  { "リファレンス" = [
+    { "kotoy コマンド" = "reference/cli.md" },
+    { "topology.json" = "reference/topology.md" },
+    { "ゲートウェイのプロトコル" = "reference/protocol.md" },
+    { "Python API" = "reference/python.md" },
   ] },
   { "アーキテクチャ" = [
-    { "全体像と構成図" = "architecture/overview.md" },
-    { "ストレージと保存形式" = "architecture/storage.md" },
-    { "SQL の読み取り経路" = "architecture/reads.md" },
+    { "設計の全体像" = "architecture/overview.md" },
+    { "ストレージ" = "architecture/storage.md" },
     { "Raft と冗長性" = "architecture/raft.md" },
-    { "トランザクション" = "architecture/transactions.md" },
-    { "範囲分割と分散取引" = "architecture/range-transactions.md" },
+    { "取引の分離と確定" = "architecture/transactions.md" },
+    { "クエリの実行" = "architecture/query.md" },
+    { "リージョン間の複製と整合性" = "architecture/multi-region.md" },
   ] },
   { "性能とロードマップ" = [
-    { "単一ノードの測定結果" = "performance/single-node.md" },
-    { "分散構成の測定結果" = "performance/distributed.md" },
-    { "ロードマップ" = "roadmap.md" },
+    { "1リージョンの測定結果" = "performance/single-region.md" },
+    { "複数リージョンの測定結果" = "performance/multi-region.md" },
+    { "機能とロードマップ" = "roadmap.md" },
   ] },
 ]
 
@@ -39,3 +47,6 @@ primary = "teal"
 [project.markdown_extensions.toc]
 permalink = true
 slugify = { object = "pymdownx.slugs.slugify", kwds = { case = "lower" } }
+
+[project.markdown_extensions.pymdownx.superfences]
+custom_fences = [{ name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" }]
