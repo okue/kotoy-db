@@ -20,6 +20,7 @@
 | `barrier` | 載る | ゲートウェイの起動確認。リーダーが確定できる状態かを確かめる |
 | `doc_read`（stale read） | 載らない | Session・Prefix・Eventual の読み取り。指定したメンバーの適用済み状態を返す |
 | `doc_feed`、`doc_status` | 載らない | change feed と global LSN の問い合わせ。応答を保留できる（long poll） |
+| `doc_trace` | 載らない | Web コンソールの「リクエストの流れ」。そのメンバーが指定の LSN を適用した時刻と、global LSN が届いた時刻を返す。各メンバーは LSN と global LSN が進んだ時刻を、直近 4096 回分だけメモリーに持つ |
 
 ## 読み取りの鮮度
 

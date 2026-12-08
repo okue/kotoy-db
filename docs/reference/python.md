@@ -66,7 +66,7 @@ from kotoydb import Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
 
 ## LocalAccount
 
-`LocalAccount(directory, *, regions=("tokyo", "osaka"), write_region=None, partitions=2, members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0), throttle_timeout_ms=10000, strong_timeout_ms=10000, console_port=0, executable=None)`
+`LocalAccount(directory, *, regions=("tokyo", "osaka"), write_region=None, write_regions=None, partitions=2, members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0), throttle_timeout_ms=10000, strong_timeout_ms=10000, console_port=0, executable=None)`
 
 `topology.json` を書き出し、`kotoy start` でアカウントを起動します。引数の意味は[構成を選んで起動する](../guides/README.md#localaccount-の引数)にあります。`with` で入ると `start()`、抜けると `stop()` を呼びます。
 
@@ -82,6 +82,7 @@ from kotoydb import Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
 | `node_states()` | `{"tokyo/1": "running" \| "paused" \| "stopped", ...}` |
 | `console()` | Web コンソールの URL を返す |
 | `topology(name="topology.json", **changes)` | 設定を書き出してパスを返す。`changes` で項目を上書きした別ファイルを作れる |
+| `write_region(partition=0)` | その物理パーティションの書き込みリージョン |
 | `path`・`spec`・`regions`・`members`・`binary` | 設定ファイルのパス、設定の内容、リージョン、メンバー数、`kotoy` の場所 |
 
 `stop_node` などのメンバーの操作は、`kotoy start` のコンソールの `POST /api/processes` を呼びます。失敗すると `KotoyError` を送出します（止まっているメンバーの一時停止など）。

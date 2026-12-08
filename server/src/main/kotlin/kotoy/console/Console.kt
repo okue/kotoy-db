@@ -52,7 +52,7 @@ internal class Console(private val topology: Topology, private val control: Proc
     }
 
     fun account(): Map<String, Any?> = mapOf(
-        "writeRegion" to topology.writeRegion,
+        "writeRegions" to topology.writeRegions,
         "regions" to topology.regions,
         "consistency" to topology.consistency,
         "levels" to LEVELS.take(strength(topology.consistency) + 1),
@@ -139,13 +139,37 @@ internal class Console(private val topology: Topology, private val control: Proc
     fun execute(body: JsonNode): Map<String, Any?> {
         val region = body.string("region")
         require(region in topology.regions) { "Unknown region $region" }
-        val command = (body.deepCopy() as ObjectNode).apply { remove("region") }
+        val command = (body.deepCopy() as ObjectNode).apply { remove(listOf("region", "trace")) }
         val op = command.string("op")
         require(op in OPERATIONS) { "Unknown operation $op" }
         val started = System.nanoTime()
-        val result = gateway(region).execute(command)
-        return mapOf("region" to region, "partition" to partitionOf(command), "result" to result,
-            "elapsedMs" to (System.nanoTime() - started) / 1_000_000.0)
+        val (result, trace) = if (body.path("trace").asBoolean()) gateway(region).traced(command)
+            else gateway(region).execute(command) to null
+        val elapsed = (System.nanoTime() - started) / 1_000_000.0
+        return mapOf("region" to region, "partition" to partitionOf(command), "result" to result, "elapsedMs" to elapsed) +
+            (trace?.let { mapOf("trace" to mapOf("start" to it.start, "end" to it.start + elapsed, "steps" to it.steps())) } ?: emptyMap())
+    }
+
+    /**
+     * When each member of every region first held [lsn] of [partition], and when its global LSN reached it,
+     * in wall-clock milliseconds: how one write spread through the account.
+     */
+    fun trace(partition: Int, lsn: Long): Map<String, Any?> {
+        require(partition in topology.partitions.indices) { "Unknown partition $partition" }
+        require(lsn >= 1) { "Expected an LSN of at least 1" }
+        val request = json.createObjectNode().put("op", "doc_trace").put("lsn", lsn)
+        val cells = topology.regions.flatMap { region -> (1..topology.members).map { region to it } }
+        val replies = cells.map { (region, member) ->
+            executor.submit(Callable<JsonNode> {
+                try {
+                    (probe(partition, region).readMember(request, member) as ObjectNode).put("member", member)
+                } catch (_: Exception) {
+                    json.createObjectNode().put("member", member).put("error", "unreachable")
+                }
+            })
+        }.map { it.get() }
+        return mapOf("partition" to partition, "lsn" to lsn, "now" to kotoy.partition.nowMs(),
+            "regions" to topology.regions.associateWith { region -> cells.indices.filter { cells[it].first == region }.map { replies[it] } })
     }
 
     /** The physical partition an operation went to, or null when it names none (such as `session`). */
@@ -219,9 +243,12 @@ internal class ConsoleServer(topology: Topology, port: Int, control: ProcessCont
                         "GET" to "/api/status" -> exchange.replyJson(200, console.status())
                         "GET" to "/api/feed" -> exchange.query().let { query ->
                             exchange.replyJson(200, console.feed(query["partition"]?.toIntOrNull() ?: 0,
-                                query["region"] ?: topology.writeRegion, query["limit"]?.toIntOrNull() ?: 20))
+                                query["region"] ?: topology.regions.first(), query["limit"]?.toIntOrNull() ?: 20))
                         }
                         "POST" to "/api/execute" -> exchange.replyJson(200, console.execute(exchange.jsonBody()))
+                        "GET" to "/api/trace" -> exchange.query().let { query ->
+                            exchange.replyJson(200, console.trace(query["partition"]?.toIntOrNull() ?: -1, query["lsn"]?.toLongOrNull() ?: 0))
+                        }
                         "GET" to "/api/processes" -> exchange.replyJson(200, console.processes())
                         "POST" to "/api/processes" -> exchange.replyJson(200, console.act(exchange.jsonBody()))
                         else -> throw Rejected(404, "Not found")

@@ -31,12 +31,14 @@ class LocalAccount:
     """Writes the account's topology.json and runs it with `kotoy start`, which owns the member processes.
 
     rtt_ms maps "regionA/regionB" to a simulated round trip in milliseconds for calls between regions.
+    write_regions gives the partitions their write regions in turn (p0 the first, p1 the second, ...), so that
+    each region commits the writes of its own partitions; by default write_region (the first region) commits all.
     members is 3 (each group tolerates one failure) or 1: one region with one member is the standalone shape.
     A directory that already holds a topology.json is reopened with that topology, and the shape arguments
     (regions, partitions, members and the rest) are ignored, because its groups and ports are fixed.
     """
 
-    def __init__(self, directory, *, regions=("tokyo", "osaka"), write_region=None, partitions=2,
+    def __init__(self, directory, *, regions=("tokyo", "osaka"), write_region=None, write_regions=None, partitions=2,
                  members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0),
                  throttle_timeout_ms=10000, strong_timeout_ms=10000, console_port=0, executable=None):
         self.directory = Path(directory)
@@ -53,8 +55,11 @@ class LocalAccount:
             self.regions = list(regions)
             self.members = members
             ports = iter(_free_ports(members * len(self.regions) * partitions))
+            writers = list(write_regions or [write_region or self.regions[0]])
+            if not set(writers) <= set(self.regions) or len(writers) > partitions:
+                raise ValueError("write_regions must name regions, at most one per partition")
             self.spec = dict(
-                writeRegion=write_region or self.regions[0],
+                writeRegion=writers[0],
                 regions=self.regions,
                 consistency=consistency,
                 boundedStaleness=dict(versions=bounded_staleness[0], seconds=bounded_staleness[1]),
@@ -63,8 +68,9 @@ class LocalAccount:
                 simulatedRttMs=dict(rtt_ms or {}),
                 containers={name: dict(partitionKey=path) for name, path in
                             (containers or {"orders": "/customerId"}).items()},
-                partitions=[{region: dict(group=str(uuid4()), ports=[next(ports) for _ in range(members)])
-                             for region in self.regions} for _ in range(partitions)],
+                partitions=[dict(writeRegion=writers[p % len(writers)],
+                                 **{region: dict(group=str(uuid4()), ports=[next(ports) for _ in range(members)])
+                                    for region in self.regions}) for p in range(partitions)],
             )
         self.path = self.topology()
         self._process = None
@@ -76,6 +82,10 @@ class LocalAccount:
         path = self.directory / name
         path.write_text(json.dumps({**self.spec, **changes}, indent=2))
         return path
+
+    def write_region(self, partition=0):
+        """The region that commits the writes of a physical partition."""
+        return self.spec["partitions"][partition].get("writeRegion", self.spec["writeRegion"])
 
     def client(self, region, **options):
         return Client(self.path, region, executable=self.binary, **options)

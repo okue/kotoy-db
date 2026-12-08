@@ -37,10 +37,12 @@ internal data class GroupSpec(val id: UUID, val ports: List<Int>) {
 
 /**
  * An account as `topology.json` describes it: every physical partition has one Raft group per region.
- * The write region assigns LSNs; the other regions replay its change feed.
+ * Each partition has one write region, which assigns its LSNs; the other regions replay its change feed.
+ * Partitions may have different write regions, so that each region commits the writes of its own partitions.
  */
 internal class Topology(
-    val writeRegion: String,
+    /** The write region of each physical partition. */
+    val writeRegions: List<String>,
     val regions: List<String>,
     val partitions: List<Map<String, GroupSpec>>,
     /** Container name to the JSON Pointer of its partition key, such as /customerId. */
@@ -60,8 +62,10 @@ internal class Topology(
 
     init {
         require(regions.isNotEmpty() && regions.distinct().size == regions.size) { "Expected distinct regions" }
-        require(writeRegion in regions) { "The write region must be one of the regions" }
         require(partitions.isNotEmpty()) { "Expected at least one partition" }
+        require(writeRegions.size == partitions.size && writeRegions.all { it in regions }) {
+            "Every partition's write region must be one of the regions"
+        }
         require(partitions.all { it.keys == regions.toSet() }) { "Every partition needs a group in every region" }
         val groups = partitions.flatMap { it.values }
         require(groups.map { it.id }.distinct().size == groups.size) { "Raft group IDs must be distinct" }
@@ -75,6 +79,11 @@ internal class Topology(
     }
 
     fun group(partition: Int, region: String): GroupSpec = partitions[partition].getValue(region)
+
+    fun writeRegion(partition: Int): String = writeRegions[partition]
+
+    /** The regions that replay [partition]'s change feed: every region but its write region. */
+    fun replicaRegions(partition: Int): List<String> = regions.filter { it != writeRegions[partition] }
 
     fun rttMs(from: String, to: String): Long = if (from == to) 0 else rtt[setOf(from, to)] ?: 0
 
@@ -93,6 +102,9 @@ internal class Topology(
 
         fun parse(root: JsonNode): Topology {
             val regions = root.path("regions").map { it.textValue() ?: error("Region names must be strings") }
+            // The account's write region is the default; a partition may name its own.
+            val writeRegion = root.path("writeRegion").asText(regions.firstOrNull() ?: "")
+            val writeRegions = root.path("partitions").map { it.path("writeRegion").asText(writeRegion) }
             val partitions = root.path("partitions").map { partition ->
                 regions.associateWith { region ->
                     val spec = partition.path(region)
@@ -113,7 +125,7 @@ internal class Topology(
             }
             val bounded = root.path("boundedStaleness")
             return Topology(
-                writeRegion = root.path("writeRegion").asText(regions.firstOrNull() ?: ""),
+                writeRegions = writeRegions,
                 regions = regions,
                 partitions = partitions,
                 containers = containers,

@@ -26,14 +26,15 @@ flowchart LR
 
 | オプション | 既定値 | 意味 |
 | --- | --- | --- |
-| `--regions A,B,...` | `local` | リージョン名。先頭が書き込みリージョン |
+| `--regions A,B,...` | `local` | リージョン名 |
+| `--write-regions A,B,...` | `--regions` の先頭 | パーティションごとの書き込みリージョン。p0, p1, … に順に割り当て、足りなければ先頭から繰り返す |
 | `--members 1\|3` | `1` | Raft グループごとのメンバー数 |
-| `--partitions N` | `1` | 物理パーティションの数 |
+| `--partitions N` | `1`（`--write-regions` を渡すとその数） | 物理パーティションの数。`--write-regions` の数以上 |
 | `--consistency LEVEL` | `session` | アカウントの整合性レベル。`strong`、`bounded`、`session`、`prefix`、`eventual` |
 | `--rtt A/B=MS,...` | なし | リージョン間の擬似 RTT（ミリ秒）。`tokyo/osaka=10,tokyo/virginia=150` の形 |
 | `--console-port PORT` | `0` | Web コンソールのポート。`0` は空いているポート |
 
-- **新しいアカウント:** `DIRECTORY/topology.json` がなければ、上の5つのオプションから作ります。ポートは空いているループバックのポート、コンテナーは `orders`（パーティションキー `/customerId`）です。ほかの設定を使うには、先に [topology.json](topology.md) を書いておきます。
+- **新しいアカウント:** `DIRECTORY/topology.json` がなければ、上の6つのオプションから作ります。ポートは空いているループバックのポート、コンテナーは `orders`（パーティションキー `/customerId`）です。ほかの設定を使うには、先に [topology.json](topology.md) を書いておきます。
 - **開き直し:** `topology.json` があれば、その設定で開きます。構成のオプションを渡すとエラーになります。
 - **出力:** 全メンバーが `ready` を出し、全グループにリーダーが立つと、`{"ready":true,"console":"http://127.0.0.1:52981/","directory":"/home/me/data"}` を1行出します。
 - **ログ:** メンバーの出力は `DIRECTORY/logs/<リージョン>-n<メンバー>.log` に追記します。
@@ -52,7 +53,7 @@ flowchart LR
 | `MEMBER` | 1 からメンバー数まで |
 
 - **出力:** 全グループのメンバーを起動したら、標準出力に `{"ready":true,"region":"tokyo","member":1}` を1行出します。ログは標準出力・標準エラーに続けて出ます。
-- **複製:** 書き込みリージョン以外のメンバーは、自分がリーダーのグループについて、書き込みリージョンの change feed を取り込みます。
+- **複製:** パーティションごとに、そこが書き込みリージョンでないメンバーは、自分がリーダーのグループについて、書き込みリージョンの change feed を取り込みます。
 - **終了:** SIGTERM・SIGINT で、取り込みを止めてからグループを閉じます。SIGKILL で止めても、確定済みの書き込みは失われません。
 - **ディレクトリの中身:** `p<番号>/kotoy-raft-v1`（グループ ID・メンバー番号・ポート。開くときに設定と照合する）、`p<番号>/log/`（Raft ログ）、`p<番号>/replica…`（RocksDB）。[ストレージ](../architecture/storage.md#メンバーのディレクトリ)
 
@@ -83,7 +84,8 @@ flowchart LR
 | `GET /api/account` | リージョン、パーティション数、メンバー数、コンテナー、整合性レベル、RTT、操作の可否 |
 | `GET /api/status` | 全パーティション × 全リージョン × 全メンバーの LSN、global、ack、Raft のロール・term・commit。1秒で答えないメンバーは `{"error":"unreachable"}` |
 | `GET /api/feed?partition=&region=&limit=` | 1メンバーが持つ change feed の直近 `limit` 件（最大 50） |
-| `POST /api/execute` | `{"region": …, "op": …}` をそのリージョンのゲートウェイで実行する。`op` は書き込み・読み取り・クエリ・`session`・`clear_session` |
+| `POST /api/execute` | `{"region": …, "op": …}` をそのリージョンのゲートウェイで実行する。`op` は書き込み・読み取り・クエリ・`session`・`clear_session`。`"trace": true` を付けると、ゲートウェイの各段階（行き先、答えたメンバー、時刻）を `trace` として返す |
+| `GET /api/trace?partition=&lsn=` | 全リージョン × 全メンバーについて、その LSN を適用した時刻（`appliedAt`）と global LSN が届いた時刻（`globalAt`）。時刻はエポックからのミリ秒。古くて記録が残っていなければ `null` |
 | `GET /api/processes`・`POST /api/processes` | メンバーのプロセスの状態と操作（`{"region", "member", "action": "stop" \| "start" \| "pause" \| "resume"}`）。`kotoy start` のコンソールだけ |
 
 この API は `kotoy start` と `kotoy console` で共通です。POST は `Content-Type: application/json` だけを受け付け（それ以外は 415）、本文は 512 KiB までです。

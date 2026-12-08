@@ -35,9 +35,11 @@ internal class Replicator(
     private val server: RaftServer,
 ) : AutoCloseable {
     private val groupId = RaftGroupId.valueOf(topology.group(partition, region).id)
-    private val source = GroupClient(topology.group(partition, topology.writeRegion).group(), 1)
-    private val writer = GroupClient(topology.group(partition, topology.writeRegion).group(), 1)
-    private val globalSource = GroupClient(topology.group(partition, topology.writeRegion).group(), 1)
+    /** The region that commits this partition's writes, whose change feed this replicator replays. */
+    private val writeRegion = topology.writeRegion(partition)
+    private val source = GroupClient(topology.group(partition, writeRegion).group(), 1)
+    private val writer = GroupClient(topology.group(partition, writeRegion).group(), 1)
+    private val globalSource = GroupClient(topology.group(partition, writeRegion).group(), 1)
     private val local = GroupClient(topology.group(partition, region).group(member), member)
     private val wan = Wan(topology, region)
     @Volatile private var sourceMember = 1
@@ -76,7 +78,7 @@ internal class Replicator(
         // The write region's global never exceeds what this region acknowledged, which is at most lsn.
         if (global >= lsn) return false
         val request = json.createObjectNode().put("op", "doc_status").put("min_global", global + 1).put("wait_ms", 1000)
-        val reply = wan.call(topology.writeRegion) { globalSource.readMember(request, sourceMember) }
+        val reply = wan.call(writeRegion) { globalSource.readMember(request, sourceMember) }
         val latest = reply.path("global").asLong()
         if (latest <= global) return false
         local.submit(json.createObjectNode().put("op", "doc_replicate").put("first", lsn + 1).put("global", latest)
@@ -122,8 +124,8 @@ internal class Replicator(
                 while (running && wanted.get() > acked) {
                     val target = wanted.get()
                     val command = json.createObjectNode().put("op", "doc_ack").put("region", region).put("lsn", target)
-                    command.putArray("regions").apply { topology.regions.filter { it != topology.writeRegion }.forEach(::add) }
-                    if (wan.call(topology.writeRegion) { writer.submit(command) }.path("status").asText() != "ok") {
+                    command.putArray("regions").apply { topology.replicaRegions(partition).forEach(::add) }
+                    if (wan.call(writeRegion) { writer.submit(command) }.path("status").asText() != "ok") {
                         failed = true
                         break
                     }
@@ -149,7 +151,7 @@ internal class Replicator(
         var failure: IOException? = null
         repeat(topology.members) {
             try {
-                return wan.call(topology.writeRegion) { source.readMember(request, sourceMember) }
+                return wan.call(writeRegion) { source.readMember(request, sourceMember) }
             } catch (e: IOException) {
                 failure = e
                 sourceMember = sourceMember % topology.members + 1
@@ -169,7 +171,7 @@ internal class Replicator(
     }
 }
 
-/** Starts this region member of every partition, plus replicators outside the write region. */
+/** Starts this region member of every partition, plus a replicator for each partition written in another region. */
 fun runNode(topologyPath: Path, directory: Path, region: String, member: Int) {
     val topology = Topology.load(topologyPath)
     require(region in topology.regions) { "Unknown region $region" }
@@ -188,8 +190,9 @@ fun runNode(topologyPath: Path, directory: Path, region: String, member: Int) {
             val spec = topology.group(partition, region)
             servers += startMember(directory.resolve("p$partition"), spec.id, member, spec.ports)
         }
-        if (region != topology.writeRegion) {
-            for (partition in topology.partitions.indices) {
+        // This region replays the partitions that another region writes.
+        for (partition in topology.partitions.indices) {
+            if (region != topology.writeRegion(partition)) {
                 replicators += Replicator(topology, partition, region, member, servers[partition])
             }
         }

@@ -14,6 +14,9 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+/** Wall-clock milliseconds with microsecond precision: every process on the host reads the same clock. */
+internal fun nowMs(): Double = java.time.Instant.now().let { it.epochSecond * 1000.0 + it.nano / 1_000_000.0 }
+
 /** Answers waiting document reads when they expire. One daemon thread serves every group in the process. */
 private val waitTimer = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("document-waits").factory())
 
@@ -26,6 +29,33 @@ internal class PartitionStateMachine(open: () -> ReplicaSnapshots) : BaseStateMa
     /** A document read parked until the partition changes (long poll), so remote callers need not poll. */
     private class Waiter(val command: JsonNode, val minIndex: Long, val future: CompletableFuture<Message>)
     private val waiters = ArrayList<Waiter>()
+
+    /**
+     * When this member's LSN and global LSN last advanced, oldest first, for tracing one write across the
+     * account: `doc_trace` answers when this member reached a given LSN. Only recent advances are kept;
+     * [floor] is the last LSN and global forgotten (or held before this process started), whose times are unknown.
+     */
+    private class Advance(val lsn: Long, val global: Long, val at: Double)
+    private val advances = ArrayDeque<Advance>()
+    private var floor: Pair<Long, Long>? = null
+
+    private fun recordAdvance(before: Pair<Long, Long>) {
+        val after = documentStatus()
+        if (after == before) return
+        if (floor == null) floor = before
+        advances.addLast(Advance(after.first, after.second, nowMs()))
+        if (advances.size > 4096) advances.removeFirst().let { floor = it.lsn to it.global }
+    }
+
+    /** When this member first held [lsn], and when its global LSN first reached it; null when unknown or not yet. */
+    private fun trace(lsn: Long): Map<String, Any?> {
+        val (current, global) = documentStatus()
+        val (floorLsn, floorGlobal) = floor ?: (current to global)
+        return mapOf("lsn" to current, "global" to global,
+            "appliedAt" to if (lsn <= floorLsn) null else advances.firstOrNull { it.lsn >= lsn }?.at,
+            "globalAt" to if (lsn <= floorGlobal) null else advances.firstOrNull { it.global >= lsn }?.at,
+            "raft" to raftStatus())
+    }
 
     /** The document LSN and the globally applied LSN, read under the same lock as log application. */
     @Synchronized
@@ -78,6 +108,7 @@ internal class PartitionStateMachine(open: () -> ReplicaSnapshots) : BaseStateMa
     override fun applyTransaction(trx: TransactionContext): CompletableFuture<Message> {
         val entry = trx.logEntry
         val position = entry.index + 1
+        val before = documentStatus()
         val result = when (val command = decodeCommand(entry.stateMachineLogEntry.logData)) {
             ReplicatedCommand.Barrier -> {
                 replica.apply(position, empty)
@@ -89,6 +120,7 @@ internal class PartitionStateMachine(open: () -> ReplicaSnapshots) : BaseStateMa
             is ReplicatedCommand.DocRead -> documents.read(position, command)
         }
         updateLastAppliedTermIndex(entry.term, entry.index)
+        recordAdvance(before)
         wake()
         return CompletableFuture.completedFuture(Message.valueOf(json.writeValueAsString(result)))
     }
@@ -132,6 +164,9 @@ internal class PartitionStateMachine(open: () -> ReplicaSnapshots) : BaseStateMa
     override fun queryStale(request: Message, minIndex: Long): CompletableFuture<Message> {
         return try {
             val command = json.readTree(request.content.newInput())
+            if (command.string("op") == "doc_trace") {
+                return CompletableFuture.completedFuture(Message.valueOf(json.writeValueAsString(trace(command.path("lsn").asLong()))))
+            }
             val wait = command.path("wait_ms").asLong(0).coerceIn(0, 1_000)
             if (wait > 0 && command.string("op") in setOf("doc_feed", "doc_status") && !documents.ready(command)) {
                 val waiter = Waiter(command, minIndex, CompletableFuture())

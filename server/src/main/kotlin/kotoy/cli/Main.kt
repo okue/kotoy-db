@@ -17,16 +17,18 @@ private val usage = """
       kotoy gateway TOPOLOGY.json REGION [MEMBER]        serve one client session (JSON Lines on stdin/stdout)
       kotoy console TOPOLOGY.json PORT                   serve the web console on 127.0.0.1:PORT (0 picks a port)
 
-    start options (the first five only shape a new account; an existing one keeps its topology.json):
-      --regions A,B,...        regions; the first one takes writes (default: local)
+    start options (all but --console-port only shape a new account; an existing one keeps its topology.json):
+      --regions A,B,...        regions (default: local)
+      --write-regions A,B,...  the region that commits each partition's writes, given to p0, p1, ... in turn
+                               (default: the first region for every partition)
       --members 1|3            members per Raft group (default: 1)
-      --partitions N           physical partitions (default: 1)
+      --partitions N           physical partitions (default: 1, or one per write region)
       --consistency LEVEL      strong, bounded, session, prefix or eventual (default: session)
       --rtt A/B=MS,...         simulated round trip between two regions, in milliseconds
       --console-port PORT      web console port on 127.0.0.1 (default: 0, a free port)
 """.trimIndent()
 
-private val shapeOptions = setOf("regions", "members", "partitions", "consistency", "rtt")
+private val shapeOptions = setOf("regions", "write-regions", "members", "partitions", "consistency", "rtt")
 
 /** Splits `DIRECTORY --name value --other=value` into positional arguments and options. */
 private fun options(args: List<String>, known: Set<String>): Pair<List<String>, Map<String, String>> {
@@ -51,11 +53,14 @@ private fun options(args: List<String>, known: Set<String>): Pair<List<String>, 
 private fun shape(options: Map<String, String>): Shape? {
     if (options.keys.none { it in shapeOptions }) return null
     val defaults = Shape()
+    val regions = options["regions"]?.split(',')?.map(String::trim) ?: defaults.regions
+    val writeRegions = options["write-regions"]?.split(',')?.map(String::trim) ?: listOf(regions.first())
     return Shape(
-        regions = options["regions"]?.split(',')?.map(String::trim) ?: defaults.regions,
+        regions = regions,
+        writeRegions = writeRegions,
         members = options["members"]?.let { requireNotNull(it.toIntOrNull()) { "--members must be 1 or 3" } } ?: defaults.members,
         partitions = options["partitions"]?.let { requireNotNull(it.toIntOrNull()) { "--partitions must be a number" } }
-            ?: defaults.partitions,
+            ?: maxOf(defaults.partitions, writeRegions.size),
         consistency = options["consistency"] ?: defaults.consistency,
         rttMs = options["rtt"]?.split(',')?.associate { pair ->
             val (regions, ms) = pair.split('=', limit = 2).also { require(it.size == 2) { "--rtt looks like tokyo/osaka=10" } }

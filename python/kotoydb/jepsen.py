@@ -126,7 +126,8 @@ class Nemesis:
     def _fault(self, kind):
         regions = self.account.regions
         if kind == "region":
-            region = self.rng.choice([r for r in regions if r != self.account.spec["writeRegion"]] or regions)
+            writers = {self.account.write_region(p) for p in range(len(self.account.spec["partitions"]))}
+            region = self.rng.choice([r for r in regions if r not in writers] or regions)
             self._record("stop_region", region)
             for member in (1, 2, 3):
                 self.account.stop_node(region, member)
@@ -210,7 +211,7 @@ def run(account, *, duration=20.0, nemesis="none", interval=3.0, clients_per_reg
 
 def _final_reads(account, history, timeout):
     """After healing, reads every member of every region once they all agree on the last LSN (or time is up)."""
-    write_region = account.spec["writeRegion"]
+    write_region = account.write_region()
     deadline = time.monotonic() + timeout
     clients = {}
     try:

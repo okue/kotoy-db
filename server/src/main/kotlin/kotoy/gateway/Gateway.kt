@@ -3,6 +3,7 @@ package kotoy.gateway
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import kotoy.partition.GroupClient
+import kotoy.partition.nowMs
 import kotoy.partition.stamp
 import kotoy.sql.Query
 import kotoy.topology.*
@@ -18,9 +19,38 @@ import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 /**
+ * What one request did on its way through a gateway, for the console: where it went, which member answered,
+ * and how long each step took. Times are wall-clock milliseconds, comparable with the members' `doc_trace`.
+ */
+internal class Trace {
+    val start = nowMs()
+    private val steps = ArrayList<Map<String, Any?>>()
+
+    @Synchronized
+    fun add(kind: String, vararg fields: Pair<String, Any?>) {
+        steps += mapOf("kind" to kind, *fields)
+    }
+
+    @Synchronized
+    fun steps(): List<Map<String, Any?>> = steps.sortedBy { (it["start"] ?: it["at"]) as Double }
+}
+
+/** The trace of the request this thread works on, if the caller asked for one. */
+private val tracing = ThreadLocal<Trace?>()
+
+/** The fields of a member's reply that show what happened, such as the status and the LSN it read at. */
+private fun summary(reply: JsonNode): Map<String, Any?> {
+    val body = reply.get("result")?.takeIf { it.isObject } ?: reply
+    return listOf("status", "lsn", "global", "behind", "mode").mapNotNull { key ->
+        body.get(key)?.takeUnless { it.isNull }?.let { key to (if (it.isNumber) it.longValue() else it.asText()) }
+    }.toMap() + ("items" to body.get("items")?.size())
+}
+
+/**
  * A client-side gateway in one region, like a Cosmos SDK instance with a preferred region.
  *
- * Writes always go to the write region. How long a write waits, and where and how a read is served,
+ * Writes always go to the write region of their partition; partitions may have different write regions.
+ * How long a write waits, and where and how a read is served,
  * depend on the consistency level:
  *
  * | level    | write completes when                    | read                                                  |
@@ -40,7 +70,6 @@ internal class Gateway(
     private val member: Int = 1,
 ) : AutoCloseable {
     private val wan = Wan(topology, region)
-    private val replicaRegions = topology.regions.filter { it != topology.writeRegion }
     private val clients = HashMap<Pair<Int, String>, GroupClient>()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
 
@@ -60,7 +89,39 @@ internal class Gateway(
     private fun command(op: String): ObjectNode = json.createObjectNode().put("op", op)
 
     private fun submit(partition: Int, target: String, command: JsonNode): JsonNode =
-        wan.call(target) { client(partition, target).submit(command) }
+        traced(partition, target, command, null) { wan.call(target) { client(partition, target).submit(command) } }
+
+    /** Records one call to [target] in the current trace: through the log when [asked] is null, else to that member. */
+    private fun traced(partition: Int, target: String, command: JsonNode, asked: Int?, call: () -> JsonNode): JsonNode {
+        val trace = tracing.get() ?: return call()
+        val start = nowMs()
+        val fields = arrayOf("op" to command.string("op"), "partition" to partition, "region" to target, "asked" to asked,
+            "rttMs" to topology.rttMs(region, target), "start" to start)
+        try {
+            val reply = call()
+            trace.add(if (asked == null) "log" else "read", *fields, "end" to nowMs(), "member" to reply.path("member").asInt(),
+                "reply" to summary(reply), "minLsn" to command.get("min_lsn")?.longValue())
+            return reply
+        } catch (e: Exception) {
+            trace.add(if (asked == null) "log" else "read", *fields, "end" to nowMs(), "error" to (e.message ?: e.javaClass.simpleName))
+            throw e
+        }
+    }
+
+    /** Runs [cmd] and returns its result with a trace of every step, as the console shows it. */
+    fun traced(cmd: JsonNode): Pair<Any?, Trace> {
+        val trace = Trace()
+        tracing.set(trace)
+        try {
+            return execute(cmd) to trace
+        } finally {
+            tracing.remove()
+        }
+    }
+
+    private fun note(kind: String, vararg fields: Pair<String, Any?>) {
+        tracing.get()?.add(kind, "at" to nowMs(), *fields)
+    }
 
     /** Members whose last read failed, by partition, region and member, with the time to stop avoiding them. */
     private val suspects = ConcurrentHashMap<Triple<Int, String, Int>, Long>()
@@ -71,13 +132,14 @@ internal class Gateway(
      */
     private fun readOrder(partition: Int, target: String, first: Int): List<Int> {
         val now = System.nanoTime()
-        return (0 until topology.members).map { (first - 1 + it) % topology.members + 1 }
-            .sortedBy { (suspects[Triple(partition, target, it)] ?: now) > now }
+        val avoided = (1..topology.members).filter { (suspects[Triple(partition, target, it)] ?: now) > now }
+        if (avoided.isNotEmpty()) note("avoid", "partition" to partition, "region" to target, "members" to avoided)
+        return (0 until topology.members).map { (first - 1 + it) % topology.members + 1 }.sortedBy { it in avoided }
     }
 
     /** Reads from one member of [target]; a failure marks it to be tried last for a while. */
     private fun readFrom(partition: Int, target: String, member: Int, command: JsonNode): JsonNode = try {
-        wan.call(target) { client(partition, target).readMember(command, member) }.also {
+        traced(partition, target, command, member) { wan.call(target) { client(partition, target).readMember(command, member) } }.also {
             suspects.remove(Triple(partition, target, member))
         }
     } catch (e: IOException) {
@@ -98,7 +160,15 @@ internal class Gateway(
         throw checkNotNull(failure)
     }
 
-    private fun <T> together(tasks: List<() -> T>): List<T> = tasks.map { task -> executor.submit(Callable { task() }) }.map(::await)
+    private fun <T> together(tasks: List<() -> T>): List<T> {
+        val trace = tracing.get()
+        return tasks.map { task ->
+            executor.submit(Callable {
+                tracing.set(trace)
+                try { task() } finally { tracing.remove() }
+            })
+        }.map(::await)
+    }
 
     private fun <T> await(future: Future<T>): T = try {
         future.get()
@@ -111,12 +181,21 @@ internal class Gateway(
      * The status request waits in the write region until then (up to a second per request).
      */
     private fun awaitGlobal(partition: Int, lsn: Long) {
-        if (replicaRegions.isEmpty()) return
+        if (topology.replicaRegions(partition).isEmpty()) return
+        val start = nowMs()
+        try {
+            pollGlobal(partition, lsn)
+        } finally {
+            tracing.get()?.add("wait", "what" to "global", "partition" to partition, "lsn" to lsn, "start" to start, "end" to nowMs())
+        }
+    }
+
+    private fun pollGlobal(partition: Int, lsn: Long) {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(topology.strongTimeoutMs)
         val request = command("doc_status").put("min_global", lsn).put("wait_ms", 1000)
         while (true) {
             val global = try {
-                readMember(partition, topology.writeRegion, member, request).get("global").longValue()
+                readMember(partition, topology.writeRegion(partition), member, request).get("global").longValue()
             } catch (_: IOException) {
                 Thread.sleep(50)
                 -1L
@@ -148,6 +227,7 @@ internal class Gateway(
     private data class Planned(val kind: String, val key: String, val doc: ObjectNode?, val ifMatch: Long?)
 
     private fun write(partition: Int, ops: List<Planned>, requestId: UUID): Map<String, Any?> {
+        note("level", "level" to topology.consistency, "partition" to partition, "write" to true)
         val request = command("doc_write").put("id", requestId.toString())
         val array = request.putArray("ops")
         for (op in ops) {
@@ -155,7 +235,7 @@ internal class Gateway(
             op.doc?.let { node.put("doc", json.writeValueAsString(it)) }
             op.ifMatch?.let { node.put("if_match", it) }
         }
-        request.putArray("regions").apply { replicaRegions.forEach(::add) }
+        request.putArray("regions").apply { topology.replicaRegions(partition).forEach(::add) }
         if (topology.consistency == "bounded") {
             request.putObject("bound").put("versions", topology.boundedVersions)
                 .put("millis", (topology.boundedSeconds * 1000).toLong())
@@ -165,8 +245,9 @@ internal class Gateway(
         var result: JsonNode
         while (true) {
             request.put("ts", System.currentTimeMillis())
-            result = submit(partition, topology.writeRegion, request).get("result")
+            result = submit(partition, topology.writeRegion(partition), request).get("result")
             if (result.string("status") != "throttled" || System.nanoTime() >= deadline) break
+            note("retry", "reason" to "throttled", "lag" to result.get("lag")?.let { json.treeToValue(it, Any::class.java) })
             Thread.sleep(20)
         }
         val status = result.string("status")
@@ -186,6 +267,7 @@ internal class Gateway(
         require(strength(level) <= strength(topology.consistency)) {
             "Consistency $level is stronger than the account default ${topology.consistency}"
         }
+        note("level", "level" to level, "partition" to partition)
         val reply = when (level) {
             "strong" -> {
                 val local = submit(partition, region, request)
@@ -219,7 +301,13 @@ internal class Gateway(
             Thread.sleep(10)
         }
         // The write region has every write the session observed.
-        return submit(partition, topology.writeRegion, request)
+        note("fallback", "reason" to "session", "partition" to partition, "minLsn" to minimum)
+        return submit(partition, topology.writeRegion(partition), request)
+    }
+
+    /** The physical partition of a logical partition, noted in the trace. */
+    private fun route(container: String, partitionKey: String): Int = topology.partitionOf(container, partitionKey).also {
+        note("route", "container" to container, "partitionKey" to partitionKey, "partition" to it)
     }
 
     // ---- request decoding ----
@@ -262,7 +350,7 @@ internal class Gateway(
         "create", "upsert", "replace", "delete" -> {
             val container = container(cmd)
             val (pk, plan) = planned(container, cmd, op)
-            write(topology.partitionOf(container, pk), listOf(plan), requestId(cmd))
+            write(route(container, pk), listOf(plan), requestId(cmd))
         }
         "batch" -> {
             val container = container(cmd)
@@ -274,12 +362,12 @@ internal class Gateway(
                 require(itemPk == pk) { "Every operation in a batch must use partition key $pk" }
                 plan
             }
-            write(topology.partitionOf(container, pk), plans, requestId(cmd))
+            write(route(container, pk), plans, requestId(cmd))
         }
         "read" -> {
             val container = container(cmd)
             val pk = cmd.string("partition_key")
-            val partition = topology.partitionOf(container, pk)
+            val partition = route(container, pk)
             val reply = read(partition, command("doc_read").put("key", itemKey(container, pk, cmd.string("id"))), level(cmd),
                 preferred(cmd))
             mapOf("item" to reply.path("items").elements().asSequence().firstOrNull()?.let { json.readTree(it.textValue()) },
@@ -288,7 +376,7 @@ internal class Gateway(
         "read_partition" -> {
             val container = container(cmd)
             val pk = cmd.string("partition_key")
-            val partition = topology.partitionOf(container, pk)
+            val partition = route(container, pk)
             val reply = read(partition, command("doc_read").put("prefix", partitionPrefix(container, pk)), level(cmd),
                 preferred(cmd))
             mapOf("items" to reply.path("items").elements().asSequence().map { json.readTree(it.textValue()) }.toList(),
@@ -337,7 +425,8 @@ internal class Gateway(
         val keyPath = topology.partitionKeyPath(container).removePrefix("/").split("/")
         val partitionKey = cmd.get("partition_key")?.takeUnless { it.isNull }?.textValue()
             ?: query.equality(keyPath, parameters)?.takeIf { it.isTextual }?.textValue()
-        val targets = partitionKey?.let { listOf(topology.partitionOf(container, it)) } ?: topology.partitions.indices.toList()
+        val targets = partitionKey?.let { listOf(route(container, it)) } ?: topology.partitions.indices.toList()
+        if (partitionKey == null) note("route", "container" to container, "partitions" to targets)
         val request = command("doc_read").put("query", text)
             .put("prefix", partitionKey?.let { partitionPrefix(container, it) } ?: containerPrefix(container))
         request.set<JsonNode>("parameters", json.valueToTree(parameters))

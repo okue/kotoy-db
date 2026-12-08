@@ -24,12 +24,16 @@ internal data class Shape(
     val consistency: String = "session",
     /** `tokyo/osaka` to a simulated round trip in milliseconds. */
     val rttMs: Map<String, Long> = emptyMap(),
+    /** Write regions given to the partitions in turn: p0 gets the first, p1 the second, and so on. */
+    val writeRegions: List<String> = listOf(regions.first()),
 ) {
     init {
         require(regions.isNotEmpty() && regions.distinct().size == regions.size) { "Expected distinct regions" }
         require(members in setOf(1, 3)) { "--members must be 1 or 3" }
         require(partitions in 1..64) { "--partitions must be between 1 and 64" }
         strength(consistency)
+        require(writeRegions.isNotEmpty() && writeRegions.all(regions::contains)) { "--write-regions must name regions" }
+        require(partitions >= writeRegions.size) { "--write-regions names more regions than there are partitions" }
         require(rttMs.all { (pair, ms) -> pair.split('/').let { it.size == 2 && it.all(regions::contains) } && ms >= 0 }) {
             "--rtt pairs must name two of the regions, such as tokyo/osaka=10"
         }
@@ -39,15 +43,16 @@ internal data class Shape(
     fun topology(): ObjectNode {
         val ports = freePorts(regions.size * members * partitions).iterator()
         return json.createObjectNode().apply {
-            put("writeRegion", regions.first())
+            put("writeRegion", writeRegions.first())
             putArray("regions").apply { regions.forEach(::add) }
             put("consistency", consistency)
             putObject("boundedStaleness").put("versions", 100).put("seconds", 5.0)
             putObject("simulatedRttMs").apply { rttMs.forEach { (pair, ms) -> put(pair, ms) } }
             putObject("containers").putObject("orders").put("partitionKey", "/customerId")
             putArray("partitions").apply {
-                repeat(partitions) {
+                repeat(partitions) { partition ->
                     addObject().apply {
+                        put("writeRegion", writeRegions[partition % writeRegions.size])
                         for (region in regions) {
                             putObject(region).put("group", UUID.randomUUID().toString())
                                 .putArray("ports").apply { repeat(members) { add(ports.next()) } }
@@ -213,7 +218,7 @@ internal fun runStart(directory: Path, shape: Shape?, consolePort: Int) {
     val home = directory.toAbsolutePath().normalize()
     val topologyPath = home.resolve("topology.json")
     if (Files.exists(topologyPath)) {
-        require(shape == null) { "$topologyPath exists; --regions, --members, --partitions, --consistency and --rtt only shape a new account" }
+        require(shape == null) { "$topologyPath exists; only --console-port applies to an existing account" }
     } else {
         Files.createDirectories(home)
         json.writerWithDefaultPrettyPrinter().writeValue(topologyPath.toFile(), (shape ?: Shape()).topology())

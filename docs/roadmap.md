@@ -10,10 +10,10 @@
 | 取引 | 1つの論理パーティション内のバッチ（全部成功か全部失敗）。`if_match` による楽観的並行性制御 | [取引の分離と確定](architecture/transactions.md) |
 | 再送 | `request_id` が同じ書き込みは一度だけ適用し、初回の結果を返す。受付記録は再起動とスナップショットを越えて残る | [応答喪失後の再送](architecture/raft.md#応答喪失後の再送) |
 | 複製 | 物理パーティション × リージョンごとの Raft グループ（1台か3台）。リーダーの選挙、分断、遅れたメンバーへのスナップショット転送 | [Raft と冗長性](architecture/raft.md) |
-| リージョン間 | 書き込みリージョンの change feed を他のリージョンが LSN 順に取り込み、ack を返す。global LSN。feed と global の long poll | [リージョン間の複製と整合性](architecture/multi-region.md) |
+| リージョン間 | 物理パーティションごとの書き込みリージョン。その change feed を他のリージョンが LSN 順に取り込み、ack を返す。global LSN。feed と global の long poll | [リージョン間の複製と整合性](architecture/multi-region.md) |
 | 整合性 | Strong・Bounded staleness・Session・Consistent prefix・Eventual。読み取りごとに弱めるレベルの指定。セッショントークンの引き継ぎ | [整合性レベルを選ぶ](guides/python.md#整合性レベルを選ぶ) |
 | クエリ | Cosmos DB 風 SQL（WHERE・ORDER BY・GROUP BY・集計・DISTINCT・TOP・OFFSET/LIMIT・組み込み関数）。パーティションキーの等値条件で1パーティションに絞る | [SQL クエリ](guides/sql.md) |
-| 観察と操作 | Web コンソール（状態の監視、出来事の検出、データの編集、クエリのルーティング表示、change feed、要求の再送、メンバーの停止・一時停止） | [Web コンソール](guides/console.md) |
+| 観察と操作 | Web コンソール（状態の監視、出来事の検出、データの編集、クエリのルーティング表示、リクエストの流れの時間軸、change feed、要求の再送、メンバーの停止・一時停止） | [Web コンソール](guides/console.md) |
 | 検証 | 障害を注入しながら履歴を記録し、レベルごとの約束（線形化、read-your-writes、遅れの上限、接頭辞、収束）を検査する | [Jepsen 風に整合性を検査する](guides/jepsen.md) |
 
 ## 次にやること
@@ -25,7 +25,7 @@
 | 未着手 | スナップショットの作成手段 | 自動作成か CLI を用意し、Raft ログと change feed が増え続けないようにする |
 | 未着手 | ネットワーク分断の注入 | リージョン間の通信を遮断し、片側のクライアントから何が見えるかを検査する |
 | 未着手 | 書き込みリージョンのフェイルオーバー | 手動の切り替えで旧書き込みリージョンを隔離できるか。計画外の切り替えで失われる書き込み（RPO）は Session・Strong でどう違うか |
-| 未設計 | 複数リージョンからの書き込み | 各リージョンで書き込み、競合を Last Writer Wins などで解決する |
+| 未設計 | 1つのパーティションへの複数リージョンからの書き込み | 各リージョンで書き込み、競合を Last Writer Wins などで解決する |
 | 未設計 | 物理パーティションの分割 | 書き込みを止めずに、パーティションを2つに分けられるか |
 
 ## 今後の検証項目

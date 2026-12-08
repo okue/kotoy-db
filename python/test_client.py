@@ -179,7 +179,7 @@ class AccountTest(unittest.TestCase):
     def test_7_console_shows_every_member_and_runs_operations(self):
         url = self.account.console()
         account = get(url + "api/account")
-        self.assertEqual((account["writeRegion"], account["partitions"], account["members"]), ("tokyo", 2, 3))
+        self.assertEqual((account["writeRegions"], account["partitions"], account["members"]), (["tokyo", "tokyo"], 2, 3))
         written = post(url + "api/execute", {"region": "osaka", "op": "upsert", "container": "orders",
                                              "doc": {"id": "console", "customerId": "console", "n": 1}})
         self.assertEqual(written["result"]["status"], "ok")
@@ -197,6 +197,26 @@ class AccountTest(unittest.TestCase):
         queried = post(url + "api/execute", {"region": "tokyo", "op": "query", "container": "orders",
                                              "query": "SELECT VALUE c.n FROM c WHERE c.customerId = 'console'"})
         self.assertEqual(queried["result"]["items"], [1])
+        # A traced write shows the gateway's call to the write region and when every member applied it.
+        traced = post(url + "api/execute", {"region": "osaka", "op": "upsert", "container": "orders", "trace": True,
+                                            "doc": {"id": "traced", "customerId": "console", "n": 2}})
+        trace = traced["trace"]
+        calls = [step for step in trace["steps"] if step["kind"] == "log"]
+        self.assertEqual([(c["region"], c["op"], c["reply"]["status"]) for c in calls], [("tokyo", "doc_write", "ok")])
+        self.assertGreaterEqual(calls[0]["end"] - calls[0]["start"], RTT_MS)
+        lsn, partition = traced["result"]["lsn"], traced["partition"]
+
+        def spread():
+            regions = get(url + f"api/trace?partition={partition}&lsn={lsn}")["regions"]
+            return regions if all(m.get("appliedAt") and m.get("globalAt") for ms in regions.values() for m in ms) else None
+        wait_until(spread, message="every member to apply the traced write")
+        regions = spread()
+        committed = min(m["appliedAt"] for m in regions["tokyo"])
+        self.assertLessEqual(committed, trace["end"])
+        # osaka replays tokyo's feed, so it applies the write after tokyo committed it.
+        self.assertGreater(min(m["appliedAt"] for m in regions["osaka"]), committed)
+        # tokyo learns the write is global only after osaka committed it and acknowledged.
+        self.assertGreaterEqual(min(m["globalAt"] for m in regions["tokyo"]), min(m["appliedAt"] for m in regions["osaka"]))
         # kotoy start serves the console, so it can stop, start, pause and resume the members.
         self.assertTrue(account["control"])
         self.assertEqual(set(get(url + "api/processes")["processes"].values()), {"running"})
@@ -315,6 +335,37 @@ class SingleRegionTest(unittest.TestCase):
                     self.assertEqual(orders.read_item("s1", "c1")["total"], 3)
                 finally:
                     account.start_node("tokyo", 1)
+
+
+
+class WriteRegionPerPartitionTest(unittest.TestCase):
+    """tokyo writes p0 and osaka writes p1: each region commits its own partition and replays the other's."""
+
+    def test_each_region_commits_its_own_partition_and_replays_the_other(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                LocalAccount(tmp, regions=("tokyo", "osaka"), write_regions=("tokyo", "osaka"), partitions=2, members=1,
+                             consistency="strong", rtt_ms={"tokyo/osaka": RTT_MS}) as account:
+            self.assertEqual([account.write_region(p) for p in (0, 1)], ["tokyo", "osaka"])
+            url = account.console()
+            self.assertEqual(get(url + "api/account")["writeRegions"], ["tokyo", "osaka"])
+            # Write from osaka until both partitions have an item; logical partitions hash onto p0 and p1.
+            written = {}
+            for i in range(64):
+                reply = post(url + "api/execute", {"region": "osaka", "op": "upsert", "container": "orders", "trace": True,
+                                                   "doc": {"id": f"w{i}", "customerId": f"c{i}", "n": i}})
+                written.setdefault(reply["partition"], reply)
+                if len(written) == 2:
+                    break
+            for partition, region in ((0, "tokyo"), (1, "osaka")):
+                calls = [s for s in written[partition]["trace"]["steps"] if s["kind"] == "log"]
+                self.assertEqual([(c["op"], c["region"]) for c in calls], [("doc_write", region)])
+            # Strong writes return once every region has them, so tokyo reads osaka's write of p1 at once.
+            item = written[1]["result"]["items"][0]
+            with account.client("tokyo") as tokyo:
+                self.assertEqual(tokyo.container("orders").read_item(item["id"], item["customerId"])["n"], item["n"])
+                for row in tokyo.status():
+                    self.assertEqual(row["tokyo"]["lsn"], row["osaka"]["lsn"])
+                    self.assertEqual(row["tokyo"]["global"], row["osaka"]["global"])
 
 
 if __name__ == "__main__":

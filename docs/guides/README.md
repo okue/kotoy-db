@@ -20,6 +20,7 @@ Python のコードは `PYTHONPATH=python` を付けて実行します。`kotoyd
 | 手元のアプリから保存・検索する | standalone（1 × 1） | `kotoy start ./data` |
 | 3台の複製とリーダー交代を試す | single region（1 × 3） | `kotoy start ./single --members 3` |
 | リージョン間の複製と整合性レベルを比べる | multi region（N × 3） | `kotoy start ./multi --regions tokyo,osaka --members 3 --rtt tokyo/osaka=10` |
+| パーティションごとに書き込むリージョンを分ける | multi region（N × 3） | `kotoy start ./geo --regions tokyo,osaka --write-regions tokyo,osaka --members 3 --rtt tokyo/osaka=10` |
 
 どの構成も、API・SQL・コンソールは同じです。違いは[基本の概念](../concepts.md#3つの構成)にあります。オプションの一覧は [kotoy start](../reference/cli.md#kotoy-start) にあります。
 
@@ -46,7 +47,8 @@ with Client("./multi/topology.json", "osaka") as client:
     print(orders.query_items("SELECT VALUE c.total FROM c WHERE c.customerId = 'c1'"))   # Session: [30]
 ```
 
-- **書き込み:** どのリージョンのクライアントからでも、最初のリージョン（書き込みリージョン）で確定し、change feed で他のリージョンへ複製されます。
+- **書き込み:** どのリージョンのクライアントからでも書けます。アイテムが入る物理パーティションの書き込みリージョンで確定し、change feed で他のリージョンへ複製されます。既定では全パーティションの書き込みリージョンが最初のリージョン（この例では tokyo）です。
+- **書き込みリージョンを分ける:** `--write-regions tokyo,osaka` は p0 を tokyo、p1 を osaka に割り当てます（足りなければ先頭から繰り返す）。osaka のクライアントが p1 に入るアイテムを書くと、リージョン間の往復なしに osaka で確定します。どのアイテムがどのパーティションに入るかはパーティションキーのハッシュで決まります。
 - **読み取り:** クライアントのリージョンで読みます。`consistency="eventual"` などで、そのリージョンのメンバーから弱いレベルで読めます。[Python から読み書きする](python.md)
 - **`--rtt`:** リージョン間の呼び出しの前後に加える擬似的な往復遅延です。すべてのプロセスは同じホストのループバックで動きます。
 
@@ -56,7 +58,7 @@ with Client("./multi/topology.json", "osaka") as client:
 | --- | --- |
 | standalone | 1台のログと RocksDB に同期書き込みしてから応答する。メンバーが止まっている間は読み書きできない |
 | single region | 残り2台で読み書きを続ける。止めたのがリーダーなら、新しいリーダーが決まるまでの数秒間、書き込みは失敗し得る。[エラーと再送](python.md#エラーと再送) |
-| multi region | 書き込みリージョンの過半数が動いていれば書き込める。他のリージョンが止まると、Strong と Bounded staleness の書き込みは待たされる |
+| multi region | パーティションごとに、その書き込みリージョンの過半数が動いていれば書き込める。他のリージョンが止まると、Strong と Bounded staleness の書き込みは待たされる |
 
 ## コードから起動する（LocalAccount）
 
@@ -85,7 +87,8 @@ with LocalAccount("./multi", regions=("tokyo", "osaka", "virginia"), partitions=
 | --- | --- | --- |
 | `directory` | 必須 | データディレクトリ。なければ作る |
 | `regions` | `("tokyo", "osaka")` | リージョン名の並び |
-| `write_region` | `regions` の先頭 | 書き込みリージョン |
+| `write_region` | `regions` の先頭 | 全パーティションの書き込みリージョン |
+| `write_regions` | なし | パーティションごとの書き込みリージョン。p0, p1, … に順に割り当てる。`write_region` より優先する |
 | `partitions` | `2` | 物理パーティションの数 |
 | `members` | `3` | グループごとのメンバー数。`1` か `3` |
 | `consistency` | `"session"` | アカウントの整合性レベル |
