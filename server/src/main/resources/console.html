@@ -713,7 +713,7 @@ PAGES.overview = {
     this.events = h("div", {});
     root.append(this.kpis,
       h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "リージョンとメンバー"),
-        h("span", { class: "hint" }, state.account.control ? "停止・一時停止を試すと、リーダーの交代や遅れを観察できます" : "メンバーの停止・起動は、コンソールを起動したスクリプト（examples/console.py）から行います")),
+        h("span", { class: "hint" }, state.account.control ? "停止・一時停止を試すと、リーダーの交代や遅れを観察できます" : "メンバーの停止・起動は、kotoy start で起動したときに画面からできます")),
         h("div", { class: "card-body" }, this.regions)),
       h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Raft グループ"), h("span", { class: "hint" }, "パーティション × リージョン。クリックすると詳細を開きます")),
         h("div", { class: "card-body" }, this.matrix)),
@@ -896,8 +896,9 @@ PAGES.data = {
       this.more = rows.length === PAGE_SIZE;
       this.info = { reply, query };
     } catch (error) { this.error = error.message; }
-    refreshCounts().then(() => this.renderList());
     this.render();
+    // The total in the header comes from the counts, which arrive after the page of items.
+    refreshCounts().then(() => { this.renderList(); this.render(); });
   },
   render() {
     const a = state.account;
@@ -910,7 +911,8 @@ PAGES.data = {
       h("span", {}, `${info.reply.region} · ${LEVEL_NAMES[state.ctx.consistency]} · ${info.reply.elapsedMs.toFixed(1)} ms`)] : []);
     if (!this.items.length) {
       fill(this.table, h("div", { class: "empty" }, h("b", {}, this.where ? "条件に合うアイテムはありません" : "アイテムはまだありません"),
-        this.where ? "WHERE 句を変えるか、クリアしてください。" : "「新しいアイテム」から作成できます。examples/console.py のプロンプトで seed と打つと、サンプルの注文を書き込みます。"));
+        this.where ? "WHERE 句を変えるか、クリアしてください。" : "「新しいアイテム」から作成するか、サンプルを書き込んで試せます。",
+        this.where ? null : h("div", {}, h("button", { class: "btn", onclick: e => this.seed(e.currentTarget) }, "サンプルを 20 件書き込む"))));
       return;
     }
     const fields = [...new Set(this.items.flatMap(d => Object.keys(d)))].filter(k => !k.startsWith("_") && k !== "id" && k !== "__partition" && k !== keyPath(this.container)[0]);
@@ -923,6 +925,22 @@ PAGES.data = {
       this.more ? h("div", { style: "padding:12px 16px" }, h("button", { class: "btn", onclick: () => this.load(true) }, "さらに読み込む")) : null));
   },
   edit(doc) { openDrawer(() => itemEditor(this.container, doc, () => this.load())); },
+  /** Upserts sample orders spread over five partition keys, so they land in several physical partitions. */
+  async seed(button) {
+    button.disabled = true;
+    const path = keyPath(this.container);
+    try {
+      for (let i = 1; i <= 20; i++) {
+        const doc = { id: `sample-${i}`, total: 1 + Math.floor(Math.random() * 100), status: ["new", "paid", "shipped"][i % 3] };
+        let parent = doc;
+        for (const part of path.slice(0, -1)) parent = parent[part] ??= {};
+        parent[path[path.length - 1]] = `c${1 + i % 5}`;
+        await execute("upsert", { container: this.container, doc }, { log: false });
+      }
+      toast("ok", "サンプルを 20 件書き込みました");
+    } catch (error) { toast("bad", "書き込めませんでした", error.message); }
+    this.load();
+  },
 };
 
 /** The item editor: Cosmos Data Explorer style. Save buttons wake up only for a valid, changed document. */

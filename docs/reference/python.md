@@ -66,27 +66,25 @@ from kotoydb import Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
 
 ## LocalAccount
 
-`LocalAccount(directory, *, regions=("tokyo", "osaka"), write_region=None, partitions=2, members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0), throttle_timeout_ms=10000, strong_timeout_ms=10000, executable=None)`
+`LocalAccount(directory, *, regions=("tokyo", "osaka"), write_region=None, partitions=2, members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0), throttle_timeout_ms=10000, strong_timeout_ms=10000, console_port=0, executable=None)`
 
-1台のホストにアカウントを起動します。引数の意味は[構成を選んで起動する](../guides/README.md#localaccount-の引数)にあります。`with` で入ると `start()`、抜けると `stop()` を呼びます。
+`topology.json` を書き出し、`kotoy start` でアカウントを起動します。引数の意味は[構成を選んで起動する](../guides/README.md#localaccount-の引数)にあります。`with` で入ると `start()`、抜けると `stop()` を呼びます。
 
 | メンバー | 内容 |
 | --- | --- |
-| `start(timeout=90)` | 全メンバーを起動し、全グループにリーダーが立つまで待つ |
-| `stop()` | コンソールと全メンバーを止める |
+| `start(timeout=90)` | `kotoy start` を実行し、全グループにリーダーが立つまで待つ。出力は `logs/start.log` |
+| `stop()` | `kotoy start` を止める。全メンバーも止まる |
 | `client(region, **options)` | そのリージョンの `Client`。`options` は `member` など |
-| `start_node(region, member)` | メンバーのプロセスを起動する。動いていれば何もしない。ログのパスを返す |
+| `start_node(region, member)` | メンバーのプロセスを起動する。動いていれば何もしない。起動の完了は待たない。ログのパスを返す |
 | `stop_node(region, member)` | 強制終了する |
 | `pause_node(region, member)` | SIGSTOP で凍結する |
 | `resume_node(region, member)` | SIGCONT で再開する |
 | `node_states()` | `{"tokyo/1": "running" \| "paused" \| "stopped", ...}` |
-| `console(port=0, timeout=60, control=True)` | Web コンソールを起動して URL を返す。`control` なら画面からメンバーを操作できる |
+| `console()` | Web コンソールの URL を返す |
 | `topology(name="topology.json", **changes)` | 設定を書き出してパスを返す。`changes` で項目を上書きした別ファイルを作れる |
 | `path`・`spec`・`regions`・`members`・`binary` | 設定ファイルのパス、設定の内容、リージョン、メンバー数、`kotoy` の場所 |
 
-### メンバーの操作を中継するしくみ
-
-`console(control=True)` は、`127.0.0.1` のランダムなポートに小さな HTTP サーバーを立て、ランダムなトークンと一緒にコンソールへ渡します（`KOTOY_CONTROL_URL`、`KOTOY_CONTROL_TOKEN`）。コンソールは画面からの操作をここへ中継し、`LocalAccount` が `stop_node` などを呼びます。トークンが一致しない要求は拒否します。
+`stop_node` などのメンバーの操作は、`kotoy start` のコンソールの `POST /api/processes` を呼びます。失敗すると `KotoyError` を送出します（止まっているメンバーの一時停止など）。
 
 ## jepsen
 

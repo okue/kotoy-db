@@ -9,12 +9,7 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.io.IOException
 import java.net.InetSocketAddress
-import java.net.URI
 import java.net.URLDecoder
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
-import java.time.Duration
 import java.nio.file.Path
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
@@ -29,50 +24,19 @@ private const val MAX_BODY = 512 * 1024
 
 private val ACTIONS = setOf("stop", "start", "pause", "resume")
 
-/**
- * The process that launched the members, such as the Python LocalAccount, when it offers to stop and start
- * them: `KOTOY_CONTROL_URL` (on loopback) and `KOTOY_CONTROL_TOKEN` name its endpoint. The console only
- * relays requests; it never owns member processes.
- */
-internal class Control(url: String, private val token: String) {
-    private val base = URI.create(url.trimEnd('/'))
-    private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build()
-
-    init {
-        require(base.scheme == "http" && base.host in setOf("127.0.0.1", "localhost")) {
-            "KOTOY_CONTROL_URL must be an http URL on 127.0.0.1"
-        }
-    }
-
+/** Stops, starts, pauses and resumes member processes: `kotoy start` offers it to the console it serves. */
+internal interface ProcessControl {
     /** `region/member` to running, paused or stopped. */
-    fun processes(): JsonNode = send(HttpRequest.newBuilder(base.resolve("/processes")).GET())
+    fun processes(): Map<String, String>
 
-    fun act(region: String, member: Int, action: String): JsonNode = send(
-        HttpRequest.newBuilder(base.resolve("/processes")).header("Content-Type", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(
-                mapOf("region" to region, "member" to member, "action" to action)))))
-
-    private fun send(request: HttpRequest.Builder): JsonNode {
-        val response = client.send(request.header("X-Kotoy-Token", token).timeout(Duration.ofSeconds(15)).build(),
-            HttpResponse.BodyHandlers.ofByteArray())
-        val body = json.readTree(response.body())
-        if (response.statusCode() != 200) throw IllegalArgumentException(body.path("error").asText("control failed"))
-        return body
-    }
-
-    companion object {
-        fun fromEnvironment(): Control? {
-            val url = System.getenv("KOTOY_CONTROL_URL") ?: return null
-            return Control(url, System.getenv("KOTOY_CONTROL_TOKEN") ?: "")
-        }
-    }
+    fun act(region: String, member: Int, action: String)
 }
 
 /**
  * Looks at an account from outside: every member of every group, the change feed, and item operations
  * through the gateway of any region. It runs no Raft member itself.
  */
-internal class Console(private val topology: Topology, private val control: Control? = null) : AutoCloseable {
+internal class Console(private val topology: Topology, private val control: ProcessControl? = null) : AutoCloseable {
     private val gateways = HashMap<String, Gateway>()
     private val probes = HashMap<Pair<Int, String>, GroupClient>()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
@@ -102,20 +66,21 @@ internal class Console(private val topology: Topology, private val control: Cont
         "control" to (control != null),
     )
 
-    /** Whether each member process runs, when the launcher offers control; otherwise unavailable. */
+    /** Whether each member process runs, when the console runs in `kotoy start`; otherwise unavailable. */
     fun processes(): Map<String, Any?> =
         if (control == null) mapOf("available" to false) else mapOf("available" to true, "processes" to control.processes())
 
-    /** Stops, starts, pauses or resumes one member process through the launcher. */
+    /** Stops, starts, pauses or resumes one member process. */
     fun act(body: JsonNode): Map<String, Any?> {
-        val control = control ?: throw Rejected(404, "This console was started without process control")
+        val control = control ?: throw Rejected(404, "This console does not run the members; start the account with kotoy start")
         val region = body.string("region")
         val member = body.path("member").asInt(0)
         val action = body.string("action")
         require(region in topology.regions) { "Unknown region $region" }
         require(member in 1..topology.members) { "Member must be between 1 and ${topology.members}" }
         require(action in ACTIONS) { "Unknown action $action. Expected one of $ACTIONS" }
-        return mapOf("available" to true, "processes" to control.act(region, member, action))
+        control.act(region, member, action)
+        return mapOf("available" to true, "processes" to control.processes())
     }
 
     /** Asks every member of every group, all at once, for its LSN, global LSN, acks and Raft role. */
@@ -233,17 +198,15 @@ private fun HttpExchange.jsonBody(): JsonNode {
     return json.readTree(bytes)
 }
 
-/** Serves the console on 127.0.0.1:[port] (0 picks a free port) until the process is stopped. */
-fun runConsole(topologyPath: Path, port: Int) {
-    require(port in 0..65535) { "Invalid port" }
-    val topology = Topology.load(topologyPath)
-    val page = checkNotNull(Console::class.java.getResourceAsStream("/console.html")).use { it.readAllBytes() }
-    val executor = Executors.newVirtualThreadPerTaskExecutor()
-    val server = HttpServer.create(InetSocketAddress("127.0.0.1", port), 64)
-    val stopped = CountDownLatch(1)
-    val closed = CountDownLatch(1)
-    val console = Console(topology, Control.fromEnvironment())
-    try {
+/** The console's web server on 127.0.0.1:[port] (0 picks a free port), serving until it is closed. */
+internal class ConsoleServer(topology: Topology, port: Int, control: ProcessControl? = null) : AutoCloseable {
+    private val console = Console(topology, control)
+    private val executor = Executors.newVirtualThreadPerTaskExecutor()
+    private val server = HttpServer.create(InetSocketAddress("127.0.0.1", port), 64)
+    val url = "http://127.0.0.1:${server.address.port}/"
+
+    init {
+        val page = checkNotNull(Console::class.java.getResourceAsStream("/console.html")).use { it.readAllBytes() }
         val bound = server.address.port
         server.executor = executor
         server.createContext("/") { exchange ->
@@ -277,17 +240,31 @@ fun runConsole(topologyPath: Path, port: Int) {
             }
         }
         server.start()
-        Runtime.getRuntime().addShutdownHook(Thread { stopped.countDown(); closed.await() })
-        println(json.writeValueAsString(mapOf("ready" to true, "url" to "http://127.0.0.1:$bound/")))
-        System.out.flush()
-        stopped.await()
-    } finally {
+    }
+
+    override fun close() {
         try {
             server.stop(0)
             executor.close()
-            console.close()
         } finally {
-            closed.countDown()
+            console.close()
         }
+    }
+}
+
+/** `kotoy console`: serves the console for an account that runs elsewhere, until the process is stopped. */
+fun runConsole(topologyPath: Path, port: Int) {
+    require(port in 0..65535) { "Invalid port" }
+    val stopped = CountDownLatch(1)
+    val closed = CountDownLatch(1)
+    Runtime.getRuntime().addShutdownHook(Thread { stopped.countDown(); closed.await() })
+    try {
+        ConsoleServer(Topology.load(topologyPath), port).use { server ->
+            println(json.writeValueAsString(mapOf("ready" to true, "url" to server.url)))
+            System.out.flush()
+            stopped.await()
+        }
+    } finally {
+        closed.countDown()
     }
 }

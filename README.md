@@ -16,25 +16,24 @@ JDK 25 と Python 3.9 以降を用意し、リポジトリのルートで実行�
 
 ```sh
 ./gradlew :server:installDist
-PYTHONPATH=python python3 examples/console.py               # tokyo と osaka、各3メンバー
-PYTHONPATH=python python3 examples/console.py --standalone  # 1リージョン・1メンバー
+server/build/install/kotoy/bin/kotoy start ./data                    # standalone（1リージョン・1メンバー）
+server/build/install/kotoy/bin/kotoy start ./multi --regions tokyo,osaka --members 3 --rtt tokyo/osaka=10
 ```
 
-表示された URL をブラウザーで開き、プロンプトに `seed` と打つとサンプルの注文が入ります。画面からメンバーを一時停止・停止して、リーダーの交代や複製の遅れを確かめられます。
+出力の `"console"` の URL をブラウザーで開き、データページの「サンプルを 20 件書き込む」でサンプルの注文を入れます。画面からメンバーを一時停止・停止して、リーダーの交代や複製の遅れを確かめられます。Ctrl+C で全部を止めます。
 
-コードからは Python の `LocalAccount` で起動して読み書きします。
+アプリからは、`kotoy start` が書いた `topology.json` を Python の `Client` に渡して読み書きします。
 
 ```python
-from kotoydb import LocalAccount
+from kotoydb import Client
 
-with LocalAccount("./kotoy-data", regions=("local",), members=1, partitions=1) as account:
-    with account.client("local") as client:
-        orders = client.container("orders")          # パーティションキーは /customerId
-        orders.upsert_item({"id": "o1", "customerId": "c1", "total": 30})
-        print(orders.query_items("SELECT c.id, c.total FROM c WHERE c.total >= @min", parameters={"@min": 10}))
+with Client("./data/topology.json", "local") as client:
+    orders = client.container("orders")          # パーティションキーは /customerId
+    orders.upsert_item({"id": "o1", "customerId": "c1", "total": 30})
+    print(orders.query_items("SELECT c.id, c.total FROM c WHERE c.total >= @min", parameters={"@min": 10}))
 ```
 
-`PYTHONPATH=python` を付けて実行します。
+`PYTHONPATH=python` を付けて実行します。テストやスクリプトでは、起動から停止までを `LocalAccount` でコードに書けます。
 
 ## ドキュメント
 
@@ -61,9 +60,9 @@ uv pip install --python .local-data/zensical-venv/bin/python -r tools/docs/requi
 ```text
 storage/     RocksDB のレプリカ（アイテム、適用位置、受付記録を1つの同期バッチで保存する）
 sql/         Cosmos DB 風 SQL の構文解析と評価
-server/      kotoy コマンド（node・gateway・console）と Raft グループ、ゲートウェイ、Web コンソール
+server/      kotoy コマンド（start・node・gateway・console）と Raft グループ、ゲートウェイ、Web コンソール
 python/      Python クライアント（kotoydb）と統合テスト
-examples/    コンソールのデモ、Jepsen 風の検査
+examples/    Jepsen 風の検査
 benchmarks/  1リージョンと複数リージョンの測定
 docs/        このリポジトリの文書
 ```

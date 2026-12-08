@@ -197,7 +197,7 @@ class AccountTest(unittest.TestCase):
         queried = post(url + "api/execute", {"region": "tokyo", "op": "query", "container": "orders",
                                              "query": "SELECT VALUE c.n FROM c WHERE c.customerId = 'console'"})
         self.assertEqual(queried["result"]["items"], [1])
-        # The console relays process control to the LocalAccount that started the members.
+        # kotoy start serves the console, so it can stop, start, pause and resume the members.
         self.assertTrue(account["control"])
         self.assertEqual(set(get(url + "api/processes")["processes"].values()), {"running"})
         processes = post(url + "api/processes", {"region": "osaka", "member": 1, "action": "pause"})["processes"]

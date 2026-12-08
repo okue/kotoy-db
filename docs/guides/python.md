@@ -7,12 +7,12 @@
 ```python
 from kotoydb import Client, LocalAccount
 
-with LocalAccount("./multi", regions=("tokyo", "osaka")) as account:
-    with account.client("osaka") as client:          # LocalAccount が起動したアカウントに
-        ...
-
-with Client("./multi/topology.json", "osaka") as client:   # 起動済みのアカウントに
+with Client("./multi/topology.json", "osaka") as client:   # kotoy start で起動したアカウントに
     ...
+
+with LocalAccount("./multi", regions=("tokyo", "osaka")) as account:
+    with account.client("osaka") as client:          # コードから起動したアカウントに
+        ...
 ```
 
 - **リージョン:** どのリージョンのクライアントでも書き込めます。書き込みは書き込みリージョンへ送られ、読み取りは整合性レベルに応じて自リージョンか書き込みリージョンで行います。

@@ -12,24 +12,23 @@ JDK 25 と Python 3.9 以降を用意し、リポジトリのルートで実行�
 
 ```sh
 ./gradlew :server:installDist
-PYTHONPATH=python python3 examples/console.py
+server/build/install/kotoy/bin/kotoy start ./multi --regions tokyo,osaka --members 3 --rtt tokyo/osaka=10
 ```
 
-表示された `console:` の URL をブラウザーで開き、プロンプトに `seed` と打ちます。概要ページで tokyo のリーダーを「一時停止」すると、数秒で別のメンバーがリーダーになる様子が見えます。
+出力の `"console"` の URL をブラウザーで開き、データページの「サンプルを 20 件書き込む」を押します。概要ページで tokyo のリーダーを「一時停止」すると、数秒で別のメンバーがリーダーになる様子が見えます。
 
-コードから使うには、`LocalAccount` でアカウントを起動し、クライアントで読み書きします。
+アプリからは、`kotoy start` が書いた `topology.json` を `Client` に渡して読み書きします。
 
 ```python
-from kotoydb import LocalAccount
+from kotoydb import Client
 
-with LocalAccount("./kotoy-data", regions=("local",), members=1, partitions=1) as account:
-    with account.client("local") as client:
-        orders = client.container("orders")          # パーティションキーは /customerId
-        orders.upsert_item({"id": "o1", "customerId": "c1", "total": 30})
-        print(orders.query_items("SELECT c.id, c.total FROM c WHERE c.total >= @min", parameters={"@min": 10}))
+with Client("./multi/topology.json", "osaka") as client:
+    orders = client.container("orders")          # パーティションキーは /customerId
+    orders.upsert_item({"id": "o1", "customerId": "c1", "total": 30})
+    print(orders.query_items("SELECT c.id, c.total FROM c WHERE c.total >= @min", parameters={"@min": 10}))
 ```
 
-`PYTHONPATH=python` を付けて実行します。同じディレクトリを渡せば、次回もそのデータを開きます。
+`PYTHONPATH=python` を付けて実行します。同じディレクトリで `kotoy start` を実行し直せば、そのデータを開き直します。
 
 ## 文書の地図
 
@@ -40,7 +39,7 @@ with LocalAccount("./kotoy-data", regions=("local",), members=1, partitions=1) a
 | 読み書き、整合性レベル、エラーと再送 | [Python から読み書きする](guides/python.md) |
 | SQL の書き方 | [SQL クエリ](guides/sql.md) |
 | 画面で状態を見る、障害を起こす | [Web コンソール](guides/console.md) |
-| Python を使わずにプロセスを起動する | [プロセスを手で起動する](guides/manual.md) |
+| メンバー・ゲートウェイ・コンソールを1つずつ起動する | [プロセスを手で起動する](guides/manual.md) |
 | 整合性の約束を障害下で検査する | [Jepsen 風に整合性を検査する](guides/jepsen.md) |
 | コマンド、設定ファイル、プロトコル、API の一覧 | [kotoy コマンド](reference/cli.md) · [topology.json](reference/topology.md) · [ゲートウェイのプロトコル](reference/protocol.md) · [Python API](reference/python.md) |
 | しくみ | [設計の全体像](architecture/overview.md) |

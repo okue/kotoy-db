@@ -48,14 +48,19 @@ flowchart LR
 ```mermaid
 flowchart TB
     cli["kotoy.cli<br/>Main（サブコマンドの振り分け）"]
+    launch["kotoy.launch<br/>Launcher・runStart"]
     node["kotoy.node<br/>runNode・Replicator"]
     gateway["kotoy.gateway<br/>Gateway・runGateway"]
-    console["kotoy.console<br/>Console・Control・runConsole"]
+    console["kotoy.console<br/>Console・ConsoleServer・ProcessControl"]
     partition["kotoy.partition<br/>Member・PartitionStateMachine<br/>DocumentPartition・GroupClient"]
     topology["kotoy.topology<br/>Topology・キーの形式・擬似 RTT"]
+    cli --> launch
     cli --> node
     cli --> gateway
     cli --> console
+    launch --> console
+    launch --> gateway
+    launch -. "kotoy node を子プロセスで起動" .-> node
     console --> gateway
     node --> partition
     gateway --> partition
@@ -73,7 +78,8 @@ flowchart TB
 | リージョン間の複製 | `kotoy.node` の `Replicator` | 取り込みは LSN の欠番を作らない。ack は実際に確定した LSN 以下だけを送る |
 | SQL の構文・関数 | `sql` の `Parser` と `Eval` | 評価は例外を投げない。ログ経由の読み取りでは、同じ評価がステートマシンの中で動くため |
 | 保存形式 | `storage` の `RocksReplica` | アイテム・記録・適用位置を1つの同期 WriteBatch で保存する |
+| 起動とプロセスの操作 | `kotoy.launch` の `Launcher` | メンバーは別プロセスで動かし、停止・凍結はシグナルで行う。`kotoy start` が止まればメンバーも止まる |
 | 設定ファイル | `kotoy.topology` の `Topology` | 読み込み時に全条件を検証する。パーティションの決め方（ハッシュ）は変えない |
-| Web コンソール | `kotoy.console` と `console.html` | Raft のメンバーを持たず、外から観察する。表示は文字列として扱い、HTML として解釈しない |
+| Web コンソール | `kotoy.console` と `console.html` | Raft のメンバーを持たず、外から観察する。プロセスの操作は `ProcessControl` を渡されたときだけ。表示は文字列として扱い、HTML として解釈しない |
 
 テストは、`storage` と `sql` の単体テスト、`server` の Raft グループの統合テスト（選挙・分断・スナップショット）、Python の統合テスト（`python/test_client.py`、`python/test_jepsen.py`）からなる。`./gradlew check` がすべてを実行する。

@@ -179,6 +179,10 @@ fun runNode(topologyPath: Path, directory: Path, region: String, member: Int) {
     val stopped = CountDownLatch(1)
     val closed = CountDownLatch(1)
     Runtime.getRuntime().addShutdownHook(Thread { stopped.countDown(); closed.await() })
+    // Under `kotoy start`, a member ends with its launcher, even when the launcher is killed.
+    System.getenv("KOTOY_LAUNCHER_PID")?.toLongOrNull()?.let { pid ->
+        ProcessHandle.of(pid).ifPresentOrElse({ it.onExit().thenRun(stopped::countDown) }, stopped::countDown)
+    }
     try {
         for (partition in topology.partitions.indices) {
             val spec = topology.group(partition, region)

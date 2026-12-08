@@ -6,21 +6,18 @@ Web コンソールは、アカウントの全メンバーの状態を外から�
 
 ## 起動する
 
-アカウントとコンソールをまとめて起動するスクリプトを使います。
+`kotoy start` がアカウントと一緒にコンソールを起動します。
 
 ```sh
-./gradlew :server:installDist
-PYTHONPATH=python python3 examples/console.py                         # tokyo と osaka、各3メンバー、2パーティション
-PYTHONPATH=python python3 examples/console.py --standalone            # 1リージョン・1メンバー
-PYTHONPATH=python python3 examples/console.py --regions tokyo,osaka,virginia --consistency strong
-PYTHONPATH=python python3 examples/console.py --dir ./kotoy-data      # データを残す・開き直す
+kotoy start ./data                                                   # standalone
+kotoy start ./multi --regions tokyo,osaka --members 3 --partitions 2 --rtt tokyo/osaka=10
 ```
 
-表示された `console:` の URL をブラウザーで開きます。プロンプトで `seed` と打つと、サンプルの注文を20件書き込みます。メンバーの停止・一時停止は、画面からもプロンプト（`stop tokyo 1`、`pause osaka 2` など）からもできます。
+出力の `"console"` の URL をブラウザーで開きます。データページで「サンプルを 20 件書き込む」を押すと、空のコンテナーにサンプルの注文が入ります。
 
 | 起動のしかた | メンバーの操作 |
 | --- | --- |
-| `examples/console.py`、`LocalAccount.console()` | 画面からできる |
+| `kotoy start`、`LocalAccount`（`account.console()` が URL を返す） | 画面からできる |
 | `kotoy console topology.json 8080` | できない。状態の表示と読み書きだけ |
 
 ## 画面の構成

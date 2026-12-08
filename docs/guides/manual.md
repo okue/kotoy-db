@@ -1,6 +1,6 @@
 # プロセスを手で起動する
 
-`LocalAccount` を使わずに、`kotoy` コマンドでメンバー・ゲートウェイ・コンソールを起動する手順です。Python 以外の言語から使うときや、プロセスの構成を確かめたいときに使います。
+`kotoy start` を使わずに、メンバー・ゲートウェイ・コンソールを1つずつ `kotoy` コマンドで起動する手順です。プロセスの構成を確かめたいときや、メンバーを別々に管理したいときに使います。ふだんは [`kotoy start`](README.md) で足ります。
 
 ```mermaid
 flowchart LR
@@ -35,7 +35,7 @@ flowchart LR
 - **ports:** メンバーごとの待ち受けポートです。数がメンバー数になり、全グループで 1 か 3 にそろえます。
 - **リージョンを増やす:** `regions` に名前を足し、各パーティションにそのリージョンのグループを足します。
 
-全項目は [topology.json](../reference/topology.md) にあります。`LocalAccount` が書き出したファイルをそのまま使うこともできます。
+全項目は [topology.json](../reference/topology.md) にあります。`kotoy start` や `LocalAccount` が書き出したファイルをそのまま使うこともできます。
 
 ## 2. メンバーを起動する
 

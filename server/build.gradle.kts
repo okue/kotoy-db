@@ -10,12 +10,16 @@ dependencies {
     implementation("org.apache.ratis:ratis-server:3.3.1")
     implementation("org.apache.ratis:ratis-grpc:3.3.1")
     runtimeOnly("org.apache.ratis:ratis-metrics-default:3.3.1")
+    runtimeOnly("org.slf4j:slf4j-nop:2.0.18")
     testImplementation("junit:junit:4.13.2")
 }
 
 application {
     mainClass.set("kotoy.cli.MainKt")
     applicationName = "kotoy"
+    // RocksDB loads its native library, and Ratis' bundled Netty allocates through sun.misc.Unsafe:
+    // allow both up front instead of printing a warning in every process.
+    applicationDefaultJvmArgs = listOf("--enable-native-access=ALL-UNNAMED", "--sun-misc-unsafe-memory-access=allow")
 }
 
 /** Python integration tests: processes per region and member, the console, and the Jepsen-style checker. */

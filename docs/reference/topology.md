@@ -1,6 +1,6 @@
 # topology.json
 
-アカウントの設定ファイルです。メンバー・ゲートウェイ・コンソールの全プロセスが同じファイルを読みます。`LocalAccount` が `<データディレクトリ>/topology.json` に書き出します。
+アカウントの設定ファイルです。メンバー・ゲートウェイ・コンソールの全プロセスが同じファイルを読みます。`kotoy start` と `LocalAccount` が `<データディレクトリ>/topology.json` に書き出します。
 
 ```json
 {
@@ -23,18 +23,18 @@
 
 ## 項目
 
-| キー | 既定値 | `LocalAccount` の引数 | 意味 |
+| キー | 既定値 | `kotoy start` のオプション・`LocalAccount` の引数 | 意味 |
 | --- | --- | --- | --- |
-| `regions` | 必須 | `regions` | リージョン名の並び。重複不可 |
+| `regions` | 必須 | `--regions`・`regions` | リージョン名の並び。重複不可 |
 | `writeRegion` | `regions` の先頭 | `write_region` | 書き込みを受け付けるリージョン |
-| `consistency` | `session` | `consistency` | アカウントの整合性レベル。`strong`、`bounded`、`session`、`prefix`、`eventual` |
+| `consistency` | `session` | `--consistency`・`consistency` | アカウントの整合性レベル。`strong`、`bounded`、`session`、`prefix`、`eventual` |
 | `boundedStaleness` | `{"versions": 100, "seconds": 5}` | `bounded_staleness=(K, T)` | Bounded staleness の上限。どちらも正の値 |
 | `throttleTimeoutMs` | `10000` | `throttle_timeout_ms` | Bounded で拒否された書き込みを、ゲートウェイが 20 ms 間隔で再試行し続ける時間 |
 | `strongTimeoutMs` | `10000` | `strong_timeout_ms` | Strong の書き込み・読み取りが、全リージョンへの到達を待つ時間 |
 | `replicationPollMs` | `10` | — | 取り込むものがなかったとき、レプリケーターが次の問い合わせまで空ける時間 |
-| `simulatedRttMs` | なし | `rtt_ms` | リージョン間の擬似 RTT（ミリ秒）。キーは `tokyo/osaka` の形で、向きは問わない |
-| `containers` | 必須 | `containers` | コンテナー名 → `{"partitionKey": "/path"}`。1つ以上 |
-| `partitions` | 必須 | `partitions`（数）・`members` | 物理パーティションごとに、リージョン名 → `{"group": UUID, "ports": [...]}` |
+| `simulatedRttMs` | なし | `--rtt`・`rtt_ms` | リージョン間の擬似 RTT（ミリ秒）。キーは `tokyo/osaka` の形で、向きは問わない |
+| `containers` | 必須 | `containers`（`kotoy start` は `orders` → `/customerId`） | コンテナー名 → `{"partitionKey": "/path"}`。1つ以上 |
+| `partitions` | 必須 | `--partitions`・`--members`・`partitions`（数）・`members` | 物理パーティションごとに、リージョン名 → `{"group": UUID, "ports": [...]}` |
 
 ## 検証される条件
 
