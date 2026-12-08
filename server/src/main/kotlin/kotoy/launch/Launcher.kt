@@ -3,7 +3,7 @@ package kotoy.launch
 import com.fasterxml.jackson.databind.node.ObjectNode
 import kotoy.console.ConsoleServer
 import kotoy.console.ProcessControl
-import kotoy.gateway.Gateway
+import kotoy.driver.Driver
 import kotoy.topology.Topology
 import kotoy.topology.json
 import kotoy.topology.strength
@@ -181,7 +181,7 @@ internal class Launcher(private val directory: Path, private val topology: Topol
             }
         }
         val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtLeast(1_000)
-        Gateway(topology, topology.regions.first()).use {
+        Driver(topology, topology.regions.first()).use {
             it.execute(json.createObjectNode().put("op", "ready").put("timeout_ms", left))
         }
     }

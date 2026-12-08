@@ -11,7 +11,7 @@ PYTHONPATH=python python3 benchmarks/single_region.py --operations 200 --items 2
 
 - **構成:** 1リージョン・1物理パーティション。ループバックで動かし、擬似 RTT はない。整合性レベルは既定の Session。
 - **データ:** 2,000件の注文を50個の論理パーティション（`customerId`）に分けて投入する。
-- **測定:** 操作ごとに20回のウォームアップの後、200回を測る。時間には Python の `Client`、ゲートウェイ（`kotoy gateway` の子プロセス）、メンバーまでの往復が入る。
+- **測定:** 操作ごとに20回のウォームアップの後、200回を測る。時間には Python の `Client`、ドライバー（`kotoy driver` の子プロセス）、メンバーまでの往復が入る。
 - **環境:** 2026-12-08、macOS 26.6.1、Apple M3 Pro、Temurin 25.0.5、Python 3.15.2、Ratis 3.3.1、RocksDB JNI 9.10.0。
 
 | 操作 | 内容 |

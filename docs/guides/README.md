@@ -95,7 +95,7 @@ with LocalAccount("./multi", regions=("tokyo", "osaka", "virginia"), partitions=
 | `containers` | `{"orders": "/customerId"}` | コンテナー名とパーティションキーのパス |
 | `rtt_ms` | なし | リージョン間の擬似 RTT。`{"tokyo/osaka": 10}` の形 |
 | `bounded_staleness` | `(100, 5.0)` | Bounded staleness の上限（版の数 K、秒数 T） |
-| `throttle_timeout_ms` | `10000` | Bounded で拒否された書き込みを、ゲートウェイが再試行し続ける時間 |
+| `throttle_timeout_ms` | `10000` | Bounded で拒否された書き込みを、ドライバーが再試行し続ける時間 |
 | `strong_timeout_ms` | `10000` | Strong の書き込み・読み取りが、全リージョンへの到達を待つ時間 |
 | `console_port` | `0` | Web コンソールのポート。`0` は空いているポート |
 | `executable` | 下記 | `kotoy` コマンドの場所 |
@@ -143,5 +143,5 @@ with LocalAccount("./multi", regions=("tokyo", "osaka", "virginia"), partitions=
 | 書き込みの応答が返らなかった、結果が分からない | 同じ `request_id` で再送します。初回の結果が返り、二重には書き込まれません。[エラーと再送](python.md#エラーと再送) |
 | リーダーを止めた直後に書き込みが失敗した | 残りのメンバーが新しいリーダーを選ぶまで（数秒）失敗し得ます。同じ `request_id` で再送します。standalone では、メンバーを起動し直すまで読み書きできません |
 | 書き込みが `throttled` や時間切れになる | Bounded staleness か Strong で、遅れているリージョンがあります。`client.status()` か[コンソール](console.md)で確認します |
-| 一時停止したメンバーがいると、最初の読み取りが約2秒かかる | ゲートウェイが応答しないメンバーを待ってから次を試すためです。数秒間はそのメンバーを後回しにするので、続く読み取りは遅くなりません |
+| 一時停止したメンバーがいると、最初の読み取りが約2秒かかる | ドライバーが応答しないメンバーを待ってから次を試すためです。数秒間はそのメンバーを後回しにするので、続く読み取りは遅くなりません |
 | `did not start` で起動に失敗する | `logs/<リージョン>-n<メンバー>.log` を確認します。ポートの衝突や、別の構成で作ったディレクトリを開いていることがあります |

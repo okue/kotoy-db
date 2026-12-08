@@ -1,7 +1,7 @@
 """Latency of one client against standalone (one member) and a three-member single region.
 
 Each shape runs on loopback with one physical partition. One Client sends requests one at a time
-and times each round trip as the caller sees it, including the `kotoy gateway` process.
+and times each round trip as the caller sees it, including the `kotoy driver` process.
 
     ./gradlew :server:installDist
     PYTHONPATH=python python3 benchmarks/single_region.py --operations 200 --items 2000

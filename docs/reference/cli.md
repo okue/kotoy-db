@@ -5,7 +5,7 @@
 ```text
 kotoy start DIRECTORY [options]
 kotoy node TOPOLOGY.json DIRECTORY REGION MEMBER
-kotoy gateway TOPOLOGY.json REGION [MEMBER]
+kotoy driver TOPOLOGY.json REGION [MEMBER]
 kotoy console TOPOLOGY.json PORT
 ```
 
@@ -57,7 +57,7 @@ flowchart LR
 - **終了:** SIGTERM・SIGINT で、取り込みを止めてからグループを閉じます。SIGKILL で止めても、確定済みの書き込みは失われません。
 - **ディレクトリの中身:** `p<番号>/kotoy-raft-v1`（グループ ID・メンバー番号・ポート。開くときに設定と照合する）、`p<番号>/log/`（Raft ログ）、`p<番号>/replica…`（RocksDB）。[ストレージ](../architecture/storage.md#メンバーのディレクトリ)
 
-## kotoy gateway
+## kotoy driver
 
 1つのリージョンのクライアントセッションを、標準入出力の JSON Lines で提供します。Python の `Client` はこれを子プロセスとして起動します。
 
@@ -67,7 +67,7 @@ flowchart LR
 | `REGION` | このセッションのリージョン。読み取りはこのリージョンで行う |
 | `MEMBER` | 最初に問い合わせるメンバー（既定 1）。Session の読み取りを始めるメンバーと、Consistent prefix で読むメンバーになる |
 
-- **出力:** 起動すると `{"ready":true}` を1行出します。そのあと、入力1行ごとに `{"result": …}` か `{"error": "…"}` を1行返します。[ゲートウェイのプロトコル](protocol.md)
+- **出力:** 起動すると `{"ready":true}` を1行出します。そのあと、入力1行ごとに `{"result": …}` か `{"error": "…"}` を1行返します。[ドライバーのプロトコル](protocol.md)
 - **終了:** 標準入力が閉じると終わります。
 - **セッション:** セッショントークンはプロセスごとに持ちます。プロセスを起動し直すと空になります。
 
@@ -84,7 +84,7 @@ flowchart LR
 | `GET /api/account` | リージョン、パーティション数、メンバー数、コンテナー、整合性レベル、RTT、操作の可否 |
 | `GET /api/status` | 全パーティション × 全リージョン × 全メンバーの LSN、global、ack、Raft のロール・term・commit。1秒で答えないメンバーは `{"error":"unreachable"}` |
 | `GET /api/feed?partition=&region=&limit=` | 1メンバーが持つ change feed の直近 `limit` 件（最大 50） |
-| `POST /api/execute` | `{"region": …, "op": …}` をそのリージョンのゲートウェイで実行する。`op` は書き込み・読み取り・クエリ・`session`・`clear_session`。`"trace": true` を付けると、ゲートウェイの各段階（行き先、答えたメンバー、時刻）を `trace` として返す |
+| `POST /api/execute` | `{"region": …, "op": …}` をそのリージョンのドライバーで実行する。`op` は書き込み・読み取り・クエリ・`session`・`clear_session`。`"trace": true` を付けると、ドライバーの各段階（行き先、答えたメンバー、時刻）を `trace` として返す |
 | `GET /api/trace?partition=&lsn=` | 全リージョン × 全メンバーについて、その LSN を適用した時刻（`appliedAt`）と global LSN が届いた時刻（`globalAt`）。時刻はエポックからのミリ秒。古くて記録が残っていなければ `null` |
 | `GET /api/processes`・`POST /api/processes` | メンバーのプロセスの状態と操作（`{"region", "member", "action": "stop" \| "start" \| "pause" \| "resume"}`）。`kotoy start` のコンソールだけ |
 

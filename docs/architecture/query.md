@@ -1,13 +1,13 @@
 # クエリの実行
 
-`query_items` の SQL は2段階で実行する。物理パーティションの各メンバーが WHERE で絞り込み、ゲートウェイが残りの処理（並べ替え、集計、射影、ページング）を受け持つ。構文と関数は [SQL クエリ](../guides/sql.md)にある。
+`query_items` の SQL は2段階で実行する。物理パーティションの各メンバーが WHERE で絞り込み、ドライバーが残りの処理（並べ替え、集計、射影、ページング）を受け持つ。構文と関数は [SQL クエリ](../guides/sql.md)にある。
 
 ## 1つのクエリの流れ
 
 ```mermaid
 sequenceDiagram
     participant C as client
-    participant G as gateway
+    participant G as driver
     participant P0 as partition 0 のメンバー
     participant P1 as partition 1 のメンバー
     C->>G: query, parameters
@@ -26,7 +26,7 @@ sequenceDiagram
 ```
 
 - **メンバー側:** `DocumentPartition` が、論理パーティション（`コンテナー \0 パーティションキー \0`）かコンテナー全体（`コンテナー \0`）の範囲を RocksDB から読み、アイテムごとに JSON をパースして `Query.matches` を評価する。[DocumentPartition](../../server/src/main/kotlin/kotoy/partition/DocumentPartition.kt)
-- **ゲートウェイ側:** 全パーティションから返ったアイテムをまとめ、`Query.finish` で結果の行を作る。[Gateway](../../server/src/main/kotlin/kotoy/gateway/Gateway.kt) · [Query](../../sql/src/main/kotlin/kotoy/sql/Query.kt)
+- **ドライバー側:** 全パーティションから返ったアイテムをまとめ、`Query.finish` で結果の行を作る。[Driver](../../server/src/main/kotlin/kotoy/driver/Driver.kt) · [Query](../../sql/src/main/kotlin/kotoy/sql/Query.kt)
 
 ## 対象パーティションの決め方
 
@@ -56,6 +56,6 @@ ORDER BY などがあるときは、どのアイテムが上位に来るかを�
 - **インデックスはない:** WHERE の評価は、走査範囲のアイテムを1件ずつパースして行う。コンテナー全体のクエリは、アイテム数に比例して遅くなる。
 - **走査はメモリに載せる:** メンバーは走査範囲を読み切ってから評価する。`limit` が減らすのは評価と転送の量で、RocksDB から読む量は変わらない。
 - **ページングはない:** 結果はすべて1つの応答で返る。継続トークンはない。
-- **ゲートウェイで全件を持つ:** ORDER BY・集計・DISTINCT は、一致した全件をゲートウェイのメモリに集めてから処理する。
+- **ドライバーで全件を持つ:** ORDER BY・集計・DISTINCT は、一致した全件をドライバーのメモリに集めてから処理する。
 
 測定値は[1リージョンの測定結果](../performance/single-region.md)にある。

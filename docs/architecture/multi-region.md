@@ -34,15 +34,15 @@ flowchart LR
 
 - **プロセス:** `kotoy node` の1プロセスが、1つのリージョンメンバーとして全パーティションのグループに参加する。3リージョン・2パーティションなら9プロセス・18グループになる。
 - **パーティションの決め方:** `SHA-256(container + "\0" + partitionKey)` の先頭32ビットを、パーティション数で等分した範囲に割り当てる。[Topology](../../server/src/main/kotlin/kotoy/topology/Topology.kt)
-- **ゲートウェイ:** `kotoy gateway` の1プロセスが、1リージョンのクライアントセッションになる。書き込みは、アイテムが入るパーティションの書き込みリージョンへ送る。自リージョンが書き込みリージョンなら、リージョン間の往復はない。読み取り先は整合性レベルで決める。[Gateway](../../server/src/main/kotlin/kotoy/gateway/Gateway.kt)
+- **ドライバー:** `kotoy driver` の1プロセスが、1リージョンのクライアントセッションになる。書き込みは、アイテムが入るパーティションの書き込みリージョンへ送る。自リージョンが書き込みリージョンなら、リージョン間の往復はない。読み取り先は整合性レベルで決める。[Driver](../../server/src/main/kotlin/kotoy/driver/Driver.kt)
 
 ## 1件の書き込みが全リージョンに届くまで
 
-virginia のゲートウェイが Strong で書き込む場合の流れ。
+virginia のドライバーが Strong で書き込む場合の流れ。
 
 ```mermaid
 sequenceDiagram
-    participant G as gateway（virginia）
+    participant G as driver（virginia）
     participant T as tokyo グループ（writer）
     participant V as virginia グループ（replica）
     V->>T: doc_feed（after=41）
@@ -72,7 +72,7 @@ sequenceDiagram
 | 要求 | 応答する条件 | 使う側 |
 | --- | --- | --- |
 | `doc_feed(after, wait_ms)` | `lsn > after` | レプリケーターの取り込みスレッド |
-| `doc_status(min_global, wait_ms)` | `global >= min_global` | レプリケーターの global スレッド、Strong を待つゲートウェイ |
+| `doc_status(min_global, wait_ms)` | `global >= min_global` | レプリケーターの global スレッド、Strong を待つドライバー |
 
 - **pull でも push に近い遅延:** 要求が書き込みリージョンで先に待っているので、新しい書き込みは確定直後に片道の遅延で届く。周期的に問い合わせると、平均で周期の半分の待ちが加わる。
 - **feed と global を分ける理由:** 1本の要求で両方を待つと、global の更新で要求が戻る。その要求が往復している間に来た書き込みは、要求が戻るまで待たされる。global を別スレッドの要求で受け取るので、feed の要求はほぼ常に書き込みリージョンで待機している。
@@ -110,7 +110,7 @@ sequenceDiagram
     1. tokyo が LSN 42 を確定する（virginia は未着）。
     2. tokyo のクライアントが Strong で LSN 42 の値を読む。
     3. その後、virginia のクライアントが Strong で読むと、LSN 41 の値が返る。
-- **待ち方:** 最新の global は書き込みリージョンにあるので、ゲートウェイは書き込みリージョンに `doc_status(min_global=L)` を送り、そこで待たせる。global が L に達すると、片道の遅延で完了が分かる。
+- **待ち方:** 最新の global は書き込みリージョンにあるので、ドライバーは書き込みリージョンに `doc_status(min_global=L)` を送り、そこで待たせる。global が L に達すると、片道の遅延で完了が分かる。
 - **時間切れ:** `strongTimeoutMs`（既定10秒）までに global が届かなければエラーを返す。このとき書き込み自体は書き込みリージョンで確定している可能性がある。結果が不明な書き込みは、同じ `request_id` で再送すれば最初の結果を受け取れる。
 
 ### Bounded staleness の判定を状態機械で行う理由
@@ -125,8 +125,8 @@ versions >= K または millis >= T なら throttled
 ```
 
 - **決定的な判断:** 判定に使う値（ack、feed の ts、命令に含まれる時刻と他リージョンの一覧）はすべてログの中にある。そのため、どのメンバーで適用しても同じ判断になる。
-- **受付記録を残さない:** `throttled` の結果は受付記録に残さない。同じ `request_id` の再送は、そのときの ack で判定し直す。ゲートウェイは `throttleTimeoutMs` まで20ms 間隔で再送する。
-- **往復は1回:** ゲートウェイは他リージョンに問い合わせない。書き込みリージョンへの1往復で、書き込みと判定が済む。
+- **受付記録を残さない:** `throttled` の結果は受付記録に残さない。同じ `request_id` の再送は、そのときの ack で判定し直す。ドライバーは `throttleTimeoutMs` まで20ms 間隔で再送する。
+- **往復は1回:** ドライバーは他リージョンに問い合わせない。書き込みリージョンへの1往復で、書き込みと判定が済む。
 
 ## 障害時の振る舞い
 

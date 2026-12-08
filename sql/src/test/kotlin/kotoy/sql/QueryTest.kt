@@ -17,7 +17,7 @@ class QueryTest {
         """{"id":"o4","customerId":"c3","total":"unknown"}""",
     ).map(json::readTree)
 
-    /** Runs a query the way a gateway does: WHERE per item, then the rest over the union. */
+    /** Runs a query the way a driver does: WHERE per item, then the rest over the union. */
     private fun run(text: String, vararg parameters: Pair<String, Any?>): List<String> {
         val params = parameters.associate { (name, value) -> name to json.valueToTree<JsonNode>(value) }
         val query = Query.parse(text)

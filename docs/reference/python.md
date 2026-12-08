@@ -10,7 +10,7 @@ from kotoydb import Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
 
 `Client(topology, region, *, member=1, executable=None)`
 
-1つのリージョンの1セッション。`with` で入ると `kotoy gateway` を子プロセスとして起動し、抜けると止めます。要求はロックで1件ずつ送ります。
+1つのリージョンの1セッション。`with` で入ると `kotoy driver` を子プロセスとして起動し、抜けると止めます。要求はロックで1件ずつ送ります。
 
 | メンバー | 内容 |
 | --- | --- |
@@ -21,7 +21,7 @@ from kotoydb import Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
 | `wait_ready(timeout=60)` | 全リージョンの全グループにリーダーが立つまで待つ |
 | `region` | このセッションのリージョン |
 
-`member` は、ゲートウェイが最初に問い合わせるメンバーです。`executable` は `kotoy` コマンドの場所で、省くと環境変数 `KOTOY_BIN`、`PATH` 上の `kotoy`、`server/build/install/kotoy/bin/kotoy` の順に探します。
+`member` は、ドライバーが最初に問い合わせるメンバーです。`executable` は `kotoy` コマンドの場所で、省くと環境変数 `KOTOY_BIN`、`PATH` 上の `kotoy`、`server/build/install/kotoy/bin/kotoy` の順に探します。
 
 ## Container
 
@@ -60,7 +60,7 @@ from kotoydb import Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
 
 | 名前 | 内容 |
 | --- | --- |
-| `KotoyError` | ゲートウェイが要求を受け付けなかった、時間切れ、セッションが閉じた |
+| `KotoyError` | ドライバーが要求を受け付けなかった、時間切れ、セッションが閉じた |
 | `WriteRejectedError(KotoyError)` | 書き込みが拒否された。`status`（`conflict`、`not_found`、`precondition_failed`、`throttled`、`not_write_region`）と `results`（操作ごとの判定） |
 | `LEVELS` | `("eventual", "prefix", "session", "bounded", "strong")`。弱い順 |
 

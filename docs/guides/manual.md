@@ -1,6 +1,6 @@
 # プロセスを手で起動する
 
-`kotoy start` を使わずに、メンバー・ゲートウェイ・コンソールを1つずつ `kotoy` コマンドで起動する手順です。プロセスの構成を確かめたいときや、メンバーを別々に管理したいときに使います。ふだんは [`kotoy start`](README.md) で足ります。
+`kotoy start` を使わずに、メンバー・ドライバー・コンソールを1つずつ `kotoy` コマンドで起動する手順です。プロセスの構成を確かめたいときや、メンバーを別々に管理したいときに使います。ふだんは [`kotoy start`](README.md) で足ります。
 
 ```mermaid
 flowchart LR
@@ -9,7 +9,7 @@ flowchart LR
         N2["kotoy node … tokyo 2"]
         N3["kotoy node … tokyo 3"]
     end
-    App["アプリ"] -- "JSON Lines<br/>（標準入出力）" --> G["kotoy gateway … tokyo"]
+    App["アプリ"] -- "JSON Lines<br/>（標準入出力）" --> G["kotoy driver … tokyo"]
     G -- Raft の要求 --> tokyo
     B["ブラウザー"] -- HTTP --> C["kotoy console …"]
     C --> tokyo
@@ -50,12 +50,12 @@ $kotoy node topology.json ./data/tokyo/n3 tokyo 3 &
 
 起動すると、標準出力に `{"ready":true,"region":"tokyo","member":1}` を1行出します。ディレクトリは、メンバーごとに別にします。再起動するときは同じディレクトリを渡すと、続きから再開します。
 
-## 3. ゲートウェイから読み書きする
+## 3. ドライバーから読み書きする
 
-ゲートウェイは、標準入力から1行1つの JSON 要求を読み、標準出力に1行1つの結果を書きます。起動時に `{"ready":true}` を出します。
+ドライバーは、標準入力から1行1つの JSON 要求を読み、標準出力に1行1つの結果を書きます。起動時に `{"ready":true}` を出します。
 
 ```sh
-$kotoy gateway topology.json tokyo
+$kotoy driver topology.json tokyo
 ```
 
 ```text
@@ -70,8 +70,8 @@ $kotoy gateway topology.json tokyo
 ```
 
 - **最初に `ready`:** メンバーの起動直後はリーダーがまだいません。`ready` は全グループにリーダーが立つまで待ちます。
-- **要求の一覧:** [ゲートウェイのプロトコル](../reference/protocol.md)
-- **Python から:** `Client("topology.json", "tokyo")` が同じゲートウェイを子プロセスとして起動します。
+- **要求の一覧:** [ドライバーのプロトコル](../reference/protocol.md)
+- **Python から:** `Client("topology.json", "tokyo")` が同じドライバーを子プロセスとして起動します。
 
 ## 4. コンソールを開く
 

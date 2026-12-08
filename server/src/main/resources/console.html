@@ -227,7 +227,7 @@ pre.json { margin: 0; padding: 12px 16px; font-family: var(--mono); font-size: 1
 .timeline .lane { stroke: var(--border); }
 .timeline .lane-bg { fill: var(--panel-2); }
 .timeline .tick { stroke: var(--border); stroke-dasharray: 2 3; }
-.timeline .gw-bar { fill: var(--accent-soft); stroke: var(--accent); }
+.timeline .driver-bar { fill: var(--accent-soft); stroke: var(--accent); }
 .timeline .wait-bar { fill: var(--warn-soft); stroke: var(--warn); }
 .timeline .call { stroke: var(--accent); stroke-width: 1.6; fill: none; }
 .timeline .call.failed { stroke: var(--bad); stroke-dasharray: 4 3; }
@@ -340,7 +340,7 @@ const WRITES = new Set(["create", "upsert", "replace", "delete", "batch"]);
 const READS = new Set(["read", "read_partition", "query"]);
 
 /**
- * Runs one operation through the gateway of the selected region. Reads use the selected consistency and
+ * Runs one operation through the driver of the selected region. Reads use the selected consistency and
  * member. Writes carry a request ID so that the request history can send them again unchanged.
  */
 async function execute(op, args, { log = true, region = state.ctx.region } = {}) {
@@ -630,7 +630,7 @@ function sessionPopover(anchor) {
   const token = state.sessions[state.ctx.region] || {};
   const pop = h("div", { class: "popover", style: `top:${rect.bottom + 8}px; left:${Math.max(8, rect.left - 120)}px` },
     h("div", { style: "font-weight:600; margin-bottom:6px" }, `${state.ctx.region} のセッショントークン`),
-    h("p", { class: "hint", style: "margin:0 0 8px" }, "このリージョンのゲートウェイが見た最大の LSN（パーティションごと）です。Session の読み取りは、この LSN 以上を持つメンバーから読みます。コンソールのタブはリージョンごとに 1 つのセッションを共有します。"),
+    h("p", { class: "hint", style: "margin:0 0 8px" }, "このリージョンのドライバーが見た最大の LSN（パーティションごと）です。Session の読み取りは、この LSN 以上を持つメンバーから読みます。コンソールのタブはリージョンごとに 1 つのセッションを共有します。"),
     Object.keys(token).length ? h("table", {}, h("tbody", {}, Object.entries(token).map(([p, lsn]) => h("tr", {}, h("td", {}, `p${p}`), h("td", { class: "num mono" }, lsn)))))
       : h("p", { class: "hint" }, "まだ何も読み書きしていません。"),
     h("div", { style: "display:flex; gap:8px; margin-top:10px" },
@@ -1138,7 +1138,7 @@ PAGES.query = {
     const templateSelect = h("select", { onchange: e => { const t = this.templates()[e.target.value]; if (t) { this.editor.value = t[1]; this.params.value = pretty(t[2]); } e.target.value = ""; } },
       h("option", { value: "" }, "例を挿入…"), this.templates().map(([label], i) => h("option", { value: i }, label)));
     this.output = h("div", {});
-    root.append(pageHead("クエリ", "Cosmos DB 風の SQL で 1 つのコンテナーを検索します。WHERE は各パーティションで、並べ替えと集計はゲートウェイで評価します。"),
+    root.append(pageHead("クエリ", "Cosmos DB 風の SQL で 1 つのコンテナーを検索します。WHERE は各パーティションで、並べ替えと集計はドライバーで評価します。"),
       h("div", { class: "card" }, h("div", { class: "card-body query-grid" },
         h("div", {}, this.editor, h("div", { style: "display:flex; gap:8px; margin-top:8px; align-items:center" },
           h("button", { class: "btn primary", onclick: () => this.run() }, "実行"), h("span", { class: "kbd" }, "⌘/Ctrl + Enter"), h("span", { style: "margin-left:auto" }, templateSelect))),
@@ -1186,7 +1186,7 @@ PAGES.query = {
         stat("問い合わせたパーティション", `${asked.length} / ${state.account.partitions}`), stat("整合性", LEVEL_NAMES[consistency]), stat("リージョン", reply.region)),
         h("div", { class: "card-body" }, h("div", { class: `banner ${routed ? "info" : "warn"}`, style: "margin:0 0 12px" },
           routed ? `パーティションキー ${compact(result.partitionKey)} で絞り込めたので、それを持つ物理パーティション p${asked[0]?.[0]} の論理パーティションだけを読みました。`
-            : "パーティションキーで絞り込めないため、全ての物理パーティションで WHERE を評価し、ゲートウェイで結果をまとめました。アイテムが増えるほど遅くなります。"),
+            : "パーティションキーで絞り込めないため、全ての物理パーティションで WHERE を評価し、ドライバーで結果をまとめました。アイテムが増えるほど遅くなります。"),
           h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "物理パーティション"), h("th", { class: "num" }, "読んだ時点の LSN"), h("th", {}, "答えたメンバー"))),
             h("tbody", {}, asked.map(([p, lsn]) => h("tr", {}, h("td", {}, `p${p}`), h("td", { class: "num mono" }, lsn), h("td", { class: "mono" }, result.members?.[p] ? `n${result.members[p]}` : "—"))))),
           h("p", { class: "hint" }, "パーティションごとに、それぞれの LSN の時点を読みます。パーティションをまたいで同じ瞬間を読む保証はありません。")));
@@ -1259,7 +1259,7 @@ PAGES.trace = {
   mount(root) {
     this.container ??= Object.keys(state.account.containers)[0];
     const input = (key, label) => h("label", {}, label, h("input", { type: "text", value: this[key], oninput: e => { this[key] = e.target.value; } }));
-    root.append(pageHead("リクエストの流れ", "1 件の操作を実行し、ゲートウェイがどのメンバーに何を頼んだか、書き込みが各リージョンのメンバーへいつ届いたかを時間軸で示します。"),
+    root.append(pageHead("リクエストの流れ", "1 件の操作を実行し、ドライバーがどのメンバーに何を頼んだか、書き込みが各リージョンのメンバーへいつ届いたかを時間軸で示します。"),
       h("div", { class: "card" }, h("div", { class: "card-body" }, h("div", { class: "trace-form" },
         h("label", {}, "操作", h("select", { onchange: e => { this.op = e.target.value; } },
           Object.entries(TRACE_OPS).map(([id, label]) => h("option", { value: id, selected: id === this.op }, label)))),
@@ -1267,7 +1267,7 @@ PAGES.trace = {
           Object.keys(state.account.containers).map(c => h("option", { value: c, selected: c === this.container }, c)))),
         input("pk", "パーティションキー"), input("id", "id"),
         h("button", { class: "btn primary", onclick: () => this.start() }, "実行して観察")),
-        h("p", { class: "hint", style: "margin:10px 0 0" }, "上部で選んだリージョンのゲートウェイから、選んだ整合性で実行します。書き込みの整合性はアカウントの既定です。リージョンや整合性を変えて、流れの違いを比べてください。"))),
+        h("p", { class: "hint", style: "margin:10px 0 0" }, "上部で選んだリージョンのドライバーから、選んだ整合性で実行します。書き込みの整合性はアカウントの既定です。リージョンや整合性を変えて、流れの違いを比べてください。"))),
       this.out = h("div", {}));
     this.render();
   },
@@ -1326,11 +1326,11 @@ PAGES.trace = {
           h("span", { class: "badge" }, `応答 ${(trace.end - trace.start).toFixed(1)} ms`))),
         h("div", { class: "card-body" }, h("p", { style: "margin:0" }, flowSummary(run)))),
       h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "時間軸"),
-        h("span", { class: "hint" }, "横軸はゲートウェイが受け付けてからの時間。矢印はゲートウェイからメンバーへの要求と応答です。")),
+        h("span", { class: "hint" }, "横軸はドライバーが受け付けてからの時間。矢印はドライバーからメンバーへの要求と応答です。")),
         h("div", { class: "card-body" }, timeline(run), h("div", { class: "hint", style: "margin-top:8px; display:flex; gap:16px; flex-wrap:wrap" },
           h("span", {}, h("span", { class: "swatch", style: "background:var(--ok)" }), "そのメンバーが LSN を適用した時刻"),
           h("span", {}, h("span", { class: "swatch", style: "background:var(--accent); border-radius:2px" }), "そのメンバーの global LSN が届いた時刻（全リージョンが持つと分かった）"),
-          h("span", {}, h("span", { class: "swatch", style: "background:var(--warn-soft); border:1px solid var(--warn); border-radius:2px" }), "ゲートウェイが待っている区間"),
+          h("span", {}, h("span", { class: "swatch", style: "background:var(--warn-soft); border:1px solid var(--warn); border-radius:2px" }), "ドライバーが待っている区間"),
           h("span", {}, "破線の縦線: クライアントへの応答"),
           h("span", {}, `★: p${run.partition ?? Object.keys(run.reply.result.partitions ?? { 0: 0 })[0]} のリーダー（直近の状態）`)))),
       h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "何が起きたか"),
@@ -1343,11 +1343,11 @@ function flowSummary(run) {
   const a = state.account, write = run.op === "upsert", writer = writerOf(run.partition ?? 0), local = run.region === writer;
   const rtt = rttBetween(run.region, writer);
   if (write) {
-    const lines = [`${run.region} のゲートウェイは、書き込みを p${run.partition} の書き込みリージョン ${writer} の Raft グループへ送ります。`,
+    const lines = [`${run.region} のドライバーは、書き込みを p${run.partition} の書き込みリージョン ${writer} の Raft グループへ送ります。`,
       local ? "同じリージョンなのでリージョン間の往復はありません。" : `リージョン間の往復で、擬似 RTT ${rtt} ms がかかります。`,
       "リーダーが LSN を採番し、過半数のメンバーのログに入ったところで確定します。"];
     if (run.consistency === "strong") lines.push("Strong なので、全リージョンがこの LSN を取り込んだ（global LSN が届いた）ことを確かめてから応答します。");
-    else if (run.consistency === "bounded") lines.push("Bounded staleness なので確定したら応答しますが、どこかのリージョンが上限を超えて遅れていると、書き込みリージョンが拒否し、ゲートウェイが再試行します。");
+    else if (run.consistency === "bounded") lines.push("Bounded staleness なので確定したら応答しますが、どこかのリージョンが上限を超えて遅れていると、書き込みリージョンが拒否し、ドライバーが再試行します。");
     else lines.push(`${LEVEL_NAMES[run.consistency]} なので確定したら応答します。他のリージョンへは change feed で非同期に届き、応答はそれを待ちません。`);
     if (a.regions.length > 1) lines.push("他のリージョンのリーダーは、書き込みリージョンの change feed を取り込んで自分のグループで確定し、ack を返します。全リージョンの ack がそろうと global LSN が進みます。");
     return lines.join("");
@@ -1362,15 +1362,15 @@ function flowSummary(run) {
     eventual: `${run.region} の${run.member ? ` n${run.member}（読むメンバーに指定）` : "ランダムなメンバー"}が、持っている状態からそのまま答えます。ログもリーダーも通しません。`,
   }[run.consistency];
   const failover = ["session", "prefix", "eventual"].includes(run.consistency) ? "答えないメンバーがあれば次のメンバーを試し、そのメンバーは数秒間あと回しにします。" : "";
-  return `${run.region} のゲートウェイは、${where}問い合わせます。${LEVEL_NAMES[run.consistency]} なので、${how}${failover}`;
+  return `${run.region} のドライバーは、${where}問い合わせます。${LEVEL_NAMES[run.consistency]} なので、${how}${failover}`;
 }
 
-/** Plain-language lines for every gateway step and member event, in time order. */
+/** Plain-language lines for every driver step and member event, in time order. */
 function flowSteps(run) {
   const trace = run.reply.trace, t0 = trace.start, a = state.account, rows = [];
   const add = (at, who, text, detail, after) => rows.push({ at, who, text, detail, after });
   for (const s of trace.steps) {
-    const who = `${run.region} GW`;
+    const who = `${run.region} ドライバー`;
     if (s.kind === "route") add(s.at, who, s.partition != null ? `パーティションキー ${compact(s.partitionKey)} のハッシュで物理パーティション p${s.partition} を選ぶ` : `パーティションキーがないので、全パーティション（${s.partitions.map(p => `p${p}`).join("、")}）に問い合わせる`);
     else if (s.kind === "log" || s.kind === "read") {
       const r = s.reply || {}, target = s.kind === "log" ? `${s.region} の Raft グループ` : `${s.region} n${s.asked}`;
@@ -1389,7 +1389,7 @@ function flowSteps(run) {
     else if (s.kind === "avoid") add(s.at, who, `${s.members.map(m => `${s.region} n${m}`).join("、")} は直前の読み取りで答えなかったので、あと回しにする（p${s.partition}）`, "応答しないメンバーを毎回待たないため。数秒たつと元の順に戻す");
     else if (s.kind === "fallback") add(s.at, who, `追いついたメンバーがないので、p${s.partition} の書き込みリージョン ${writerOf(s.partition)} で読む`);
   }
-  add(trace.end, `${run.region} GW`, "クライアントに応答する", `合計 ${(trace.end - t0).toFixed(1)} ms`);
+  add(trace.end, `${run.region} ドライバー`, "クライアントに応答する", `合計 ${(trace.end - t0).toFixed(1)} ms`);
   if (run.members) {
     for (const [region, members] of Object.entries(run.members.regions)) {
       for (const m of members) {
@@ -1416,7 +1416,7 @@ function svg(tag, attrs, ...children) {
   return el;
 }
 
-/** Swimlanes: the gateway on top, then every member of every region; time runs left to right. */
+/** Swimlanes: the driver on top, then every member of every region; time runs left to right. */
 function timeline(run) {
   const a = state.account, trace = run.reply.trace, t0 = trace.start;
   const memberTimes = run.members ? Object.values(run.members.regions).flat().flatMap(m => [m.appliedAt, m.globalAt]).filter(Boolean) : [];
@@ -1427,7 +1427,7 @@ function timeline(run) {
     const end = lx > W - 140;
     return svg("text", { x: end ? Math.min(lx, W - right) - 8 : lx, y: ly, class: `call-label ${kind ? `label-${kind}` : ""}`, "text-anchor": end ? "end" : "start" }, text);
   };
-  const lanes = [{ key: "gw", label: `${run.region} GW` }];
+  const lanes = [{ key: "driver", label: `${run.region} ドライバー` }];
   for (const region of a.regions) for (let m = 1; m <= a.members; m++) lanes.push({ key: `${region}/${m}`, label: `n${m}`, region, member: m });
   let y = top; const laneY = {}; const regionTop = {};
   for (const lane of lanes) {
@@ -1454,13 +1454,13 @@ function timeline(run) {
     g.push(svg("text", { x: 8, y: laneY[`${region}/1`] + 4, class: "region-label" }, region),
       region === writerOf(run.partition ?? Number(Object.keys(run.reply.result.partitions ?? { 0: 0 })[0])) ? svg("text", { x: 8, y: laneY[`${region}/1`] + 18 }, "書き込み") : null);
   }
-  // the gateway's own time: from receiving the request to answering it, with the waits
-  const gy = laneY.gw;
-  g.push(svg("rect", { x: x(t0), y: gy - 7, width: Math.max(1, x(trace.end) - x(t0)), height: 14, rx: 3, class: "gw-bar" }));
+  // the driver's own time: from receiving the request to answering it, with the waits
+  const gy = laneY.driver;
+  g.push(svg("rect", { x: x(t0), y: gy - 7, width: Math.max(1, x(trace.end) - x(t0)), height: 14, rx: 3, class: "driver-bar" }));
   for (const s of trace.steps.filter(s => s.kind === "wait")) {
     g.push(svg("rect", { x: x(s.start), y: gy - 7, width: Math.max(1, x(s.end) - x(s.start)), height: 14, rx: 3, class: "wait-bar" }, svg("title", {}, `global LSN ${s.lsn} を待つ ${(s.end - s.start).toFixed(1)} ms`)));
   }
-  // calls: out to the member, served there, back to the gateway; half the simulated RTT each way
+  // calls: out to the member, served there, back to the driver; half the simulated RTT each way
   for (const s of trace.steps.filter(s => s.kind === "log" || s.kind === "read")) {
     const member = s.error ? s.asked : s.member, ly = laneY[`${s.region}/${member}`];
     if (ly == null) continue;

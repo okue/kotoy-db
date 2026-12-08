@@ -1,6 +1,6 @@
 # topology.json
 
-アカウントの設定ファイルです。メンバー・ゲートウェイ・コンソールの全プロセスが同じファイルを読みます。`kotoy start` と `LocalAccount` が `<データディレクトリ>/topology.json` に書き出します。
+アカウントの設定ファイルです。メンバー・ドライバー・コンソールの全プロセスが同じファイルを読みます。`kotoy start` と `LocalAccount` が `<データディレクトリ>/topology.json` に書き出します。
 
 ```json
 {
@@ -30,7 +30,7 @@
 | `writeRegion` | `regions` の先頭 | `write_region` | パーティションに `writeRegion` がないときの書き込みリージョン |
 | `consistency` | `session` | `--consistency`・`consistency` | アカウントの整合性レベル。`strong`、`bounded`、`session`、`prefix`、`eventual` |
 | `boundedStaleness` | `{"versions": 100, "seconds": 5}` | `bounded_staleness=(K, T)` | Bounded staleness の上限。どちらも正の値 |
-| `throttleTimeoutMs` | `10000` | `throttle_timeout_ms` | Bounded で拒否された書き込みを、ゲートウェイが 20 ms 間隔で再試行し続ける時間 |
+| `throttleTimeoutMs` | `10000` | `throttle_timeout_ms` | Bounded で拒否された書き込みを、ドライバーが 20 ms 間隔で再試行し続ける時間 |
 | `strongTimeoutMs` | `10000` | `strong_timeout_ms` | Strong の書き込み・読み取りが、全リージョンへの到達を待つ時間 |
 | `replicationPollMs` | `10` | — | 取り込むものがなかったとき、レプリケーターが次の問い合わせまで空ける時間 |
 | `simulatedRttMs` | なし | `--rtt`・`rtt_ms` | リージョン間の擬似 RTT（ミリ秒）。キーは `tokyo/osaka` の形で、向きは問わない |
@@ -55,4 +55,4 @@
 | `consistency`、`boundedStaleness`、各タイムアウト、`simulatedRttMs` | 全プロセスを同じファイルで起動し直せば変えられる |
 | `regions`、`writeRegion`（パーティションごとのものも）、`partitions`、`containers`、メンバー数 | 変えられない。新しいディレクトリで作り直す |
 
-`LocalAccount.topology(name, **changes)` は、項目を変えたファイルを別名で書き出します。たとえば `account.topology("bounded.json", consistency="bounded")` を `Client` に渡すと、ゲートウェイだけ別の設定で動かせます。
+`LocalAccount.topology(name, **changes)` は、項目を変えたファイルを別名で書き出します。たとえば `account.topology("bounded.json", consistency="bounded")` を `Client` に渡すと、ドライバーだけ別の設定で動かせます。

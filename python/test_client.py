@@ -197,7 +197,7 @@ class AccountTest(unittest.TestCase):
         queried = post(url + "api/execute", {"region": "tokyo", "op": "query", "container": "orders",
                                              "query": "SELECT VALUE c.n FROM c WHERE c.customerId = 'console'"})
         self.assertEqual(queried["result"]["items"], [1])
-        # A traced write shows the gateway's call to the write region and when every member applied it.
+        # A traced write shows the driver's call to the write region and when every member applied it.
         traced = post(url + "api/execute", {"region": "osaka", "op": "upsert", "container": "orders", "trace": True,
                                             "doc": {"id": "traced", "customerId": "console", "n": 2}})
         trace = traced["trace"]

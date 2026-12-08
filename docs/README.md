@@ -39,9 +39,9 @@ with Client("./multi/topology.json", "osaka") as client:
 | 読み書き、整合性レベル、エラーと再送 | [Python から読み書きする](guides/python.md) |
 | SQL の書き方 | [SQL クエリ](guides/sql.md) |
 | 画面で状態を見る、障害を起こす | [Web コンソール](guides/console.md) |
-| メンバー・ゲートウェイ・コンソールを1つずつ起動する | [プロセスを手で起動する](guides/manual.md) |
+| メンバー・ドライバー・コンソールを1つずつ起動する | [プロセスを手で起動する](guides/manual.md) |
 | 整合性の約束を障害下で検査する | [Jepsen 風に整合性を検査する](guides/jepsen.md) |
-| コマンド、設定ファイル、プロトコル、API の一覧 | [kotoy コマンド](reference/cli.md) · [topology.json](reference/topology.md) · [ゲートウェイのプロトコル](reference/protocol.md) · [Python API](reference/python.md) |
+| コマンド、設定ファイル、プロトコル、API の一覧 | [kotoy コマンド](reference/cli.md) · [topology.json](reference/topology.md) · [ドライバーのプロトコル](reference/protocol.md) · [Python API](reference/python.md) |
 | しくみ | [設計の全体像](architecture/overview.md) |
 | 速さ | [1リージョン](performance/single-region.md) · [複数リージョン](performance/multi-region.md) |
 | できること・できないこと | [機能とロードマップ](roadmap.md) |

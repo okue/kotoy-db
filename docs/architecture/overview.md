@@ -12,12 +12,12 @@ kotoy-db は、Azure Cosmos DB 風のドキュメントデータベースであ�
 | single region | 3メンバーの Raft グループ | 3台の過半数（2台）に複製した時点 | Strong・Bounded はログ経由、Session・Prefix・Eventual はメンバーの適用済み状態から |
 | multi region | 上と同じグループを、リージョンごとに1つずつ持つ | パーティションごとに決めた書き込みリージョンのグループで確定。他のリージョンへは非同期に複製 | 整合性レベルで、待つ相手と読むメンバーが変わる |
 
-![クライアントはゲートウェイを通して読み書きする。standalone は1メンバー、single region は3メンバーで確定し、multi region は書き込みリージョンから他リージョンへ change feed で複製する](architecture.svg)
+![クライアントはドライバーを通して読み書きする。standalone は1メンバー、single region は3メンバーで確定し、multi region は書き込みリージョンから他リージョンへ change feed で複製する](architecture.svg)
 
 ## 1件の書き込みと読み取りの経路
 
-1. **クライアント:** Python の `Client` は、自リージョンのゲートウェイ `kotoy gateway` を子プロセスとして起動し、標準入出力で JSON Lines をやり取りする。Web コンソールは、リージョンごとのゲートウェイを1つのプロセスに持つ。
-2. **ゲートウェイ:** パーティションキーのハッシュで物理パーティションを選ぶ。書き込みは、そのパーティションの書き込みリージョンのグループへ `doc_write` として送る。読み取りとクエリは、整合性レベルに応じて自リージョンか書き込みリージョンへ送る。[Gateway](../../server/src/main/kotlin/kotoy/gateway/Gateway.kt)
+1. **クライアント:** Python の `Client` は、自リージョンのドライバー `kotoy driver` を子プロセスとして起動し、標準入出力で JSON Lines をやり取りする。Web コンソールは、リージョンごとのドライバーを1つのプロセスに持つ。
+2. **ドライバー:** パーティションキーのハッシュで物理パーティションを選ぶ。書き込みは、そのパーティションの書き込みリージョンのグループへ `doc_write` として送る。読み取りとクエリは、整合性レベルに応じて自リージョンか書き込みリージョンへ送る。[Driver](../../server/src/main/kotlin/kotoy/driver/Driver.kt)
 3. **メンバー:** Ratis がログの順序を確定し、各メンバーの `PartitionStateMachine` が `DocumentPartition` に渡す。`DocumentPartition` は条件（存在、`if_match`）を検査して LSN を採番し、アイテム・LSN・change feed を `RocksReplica` に1つのバッチで保存する。[DocumentPartition](../../server/src/main/kotlin/kotoy/partition/DocumentPartition.kt)
 4. **複製（multi region）:** 他のリージョンでは、グループのリーダーで動く `Replicator` が書き込みリージョンの feed を読み、自グループのログで確定する。確定した LSN は `doc_ack` で書き込みリージョンに返す。[複製の流れ](multi-region.md#1件の書き込みが全リージョンに届くまで)
 
@@ -50,29 +50,29 @@ flowchart TB
     cli["kotoy.cli<br/>Main（サブコマンドの振り分け）"]
     launch["kotoy.launch<br/>Launcher・runStart"]
     node["kotoy.node<br/>runNode・Replicator"]
-    gateway["kotoy.gateway<br/>Gateway・runGateway"]
+    driver["kotoy.driver<br/>Driver・runDriver"]
     console["kotoy.console<br/>Console・ConsoleServer・ProcessControl"]
     partition["kotoy.partition<br/>Member・PartitionStateMachine<br/>DocumentPartition・GroupClient"]
     topology["kotoy.topology<br/>Topology・キーの形式・擬似 RTT"]
     cli --> launch
     cli --> node
-    cli --> gateway
+    cli --> driver
     cli --> console
     launch --> console
-    launch --> gateway
+    launch --> driver
     launch -. "kotoy node を子プロセスで起動" .-> node
-    console --> gateway
+    console --> driver
     node --> partition
-    gateway --> partition
+    driver --> partition
     console --> partition
     partition --> topology
-    gateway --> topology
+    driver --> topology
     node --> topology
 ```
 
 | 変更したいこと | 主に扱う場所 | 守る契約 |
 | --- | --- | --- |
-| API と整合性レベル | `kotoy.gateway` の `Gateway` | 書き込みは書き込みリージョンへ送る。読み取りはアカウントより弱いレベルだけを受け付ける |
+| API と整合性レベル | `kotoy.driver` の `Driver` | 書き込みは書き込みリージョンへ送る。読み取りはアカウントより弱いレベルだけを受け付ける |
 | 書き込みの判定と LSN | `kotoy.partition` の `DocumentPartition` | 判断はログに含まれる値だけで決める。どのメンバーで適用しても同じ結果にするため |
 | Raft の命令とログ経由の読み取り | `kotoy.partition` の `Command`・`PartitionStateMachine` | 命令は 512 KiB まで。保留した読み取り（long poll）は、適用の後に起こす |
 | リージョン間の複製 | `kotoy.node` の `Replicator` | 取り込みは LSN の欠番を作らない。ack は実際に確定した LSN 以下だけを送る |

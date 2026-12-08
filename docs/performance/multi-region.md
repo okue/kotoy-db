@@ -14,7 +14,7 @@ PYTHONPATH=python python3 benchmarks/multi_region.py --operations 20
 ## 何を測ったか
 
 - **構成:** tokyo（書き込みリージョン）・osaka・virginia の3リージョン、1パーティション。9プロセスを1台のホストで動かす。
-- **擬似 RTT:** tokyo–osaka 10ms、tokyo–virginia 150ms、osaka–virginia 160ms。ゲートウェイとレプリケーターのリージョン間呼び出しの前後に、RTT の半分ずつ待ちを入れる。
+- **擬似 RTT:** tokyo–osaka 10ms、tokyo–virginia 150ms、osaka–virginia 160ms。ドライバーとレプリケーターのリージョン間呼び出しの前後に、RTT の半分ずつ待ちを入れる。
 - **書き込み・読み取り:** tokyo と virginia のクライアントが、それぞれ20件を upsert し、直後に同じアイテムを読む。値は20回の中央値。
 - **古い読み取り:** tokyo が書き込みの完了を返した直後に、別セッションの virginia が同じアイテムを読み、古い値だった回数。
 

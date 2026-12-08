@@ -1,7 +1,7 @@
 package kotoy.cli
 
 import kotoy.console.runConsole
-import kotoy.gateway.runGateway
+import kotoy.driver.runDriver
 import kotoy.launch.Shape
 import kotoy.launch.runStart
 import kotoy.node.runNode
@@ -14,7 +14,7 @@ private val usage = """
     usage:
       kotoy start DIRECTORY [options]                    run the account in DIRECTORY and its web console
       kotoy node TOPOLOGY.json DIRECTORY REGION MEMBER   run member MEMBER of every partition in REGION
-      kotoy gateway TOPOLOGY.json REGION [MEMBER]        serve one client session (JSON Lines on stdin/stdout)
+      kotoy driver TOPOLOGY.json REGION [MEMBER]         serve one client session (JSON Lines on stdin/stdout)
       kotoy console TOPOLOGY.json PORT                   serve the web console on 127.0.0.1:PORT (0 picks a port)
 
     start options (all but --console-port only shape a new account; an existing one keeps its topology.json):
@@ -90,9 +90,9 @@ fun main(args: Array<String>) {
                 runNode(Path.of(rest[0]), Path.of(rest[1]), rest[2], rest[3].toInt())
                 exitProcess(0)
             }
-            "gateway" -> {
+            "driver" -> {
                 require(rest.size in 2..3) { usage }
-                runGateway(Path.of(rest[0]), rest[1], rest.getOrNull(2)?.toInt() ?: 1)
+                runDriver(Path.of(rest[0]), rest[1], rest.getOrNull(2)?.toInt() ?: 1)
             }
             "console" -> {
                 require(rest.size == 2) { usage }

@@ -1,6 +1,6 @@
 # Python から読み書きする
 
-`kotoydb.Client` は、1つのリージョンの1セッションです。`kotoy gateway` を子プロセスとして起動し、標準入出力の JSON Lines でやり取りします。メソッドの一覧は [Python API](../reference/python.md) にあります。
+`kotoydb.Client` は、1つのリージョンの1セッションです。`kotoy driver` を子プロセスとして起動し、標準入出力の JSON Lines でやり取りします。メソッドの一覧は [Python API](../reference/python.md) にあります。
 
 ## クライアントを開く
 

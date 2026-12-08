@@ -1,4 +1,4 @@
-package kotoy.gateway
+package kotoy.driver
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 /**
- * What one request did on its way through a gateway, for the console: where it went, which member answered,
+ * What one request did on its way through a driver, for the console: where it went, which member answered,
  * and how long each step took. Times are wall-clock milliseconds, comparable with the members' `doc_trace`.
  */
 internal class Trace {
@@ -47,7 +47,7 @@ private fun summary(reply: JsonNode): Map<String, Any?> {
 }
 
 /**
- * A client-side gateway in one region, like a Cosmos SDK instance with a preferred region.
+ * A client-side driver in one region, like a Cosmos SDK instance with a preferred region.
  *
  * Writes always go to the write region of their partition; partitions may have different write regions.
  * How long a write waits, and where and how a read is served,
@@ -61,10 +61,10 @@ private fun summary(reply: JsonNode): Map<String, Any?> {
  * | prefix   | committed in the write region            | one local replica (always the same member)            |
  * | eventual | committed in the write region            | a random local replica                                |
  *
- * The write region learns what every other region has applied from their acknowledgements, so the gateway
+ * The write region learns what every other region has applied from their acknowledgements, so the driver
  * only ever waits on the write region.
  */
-internal class Gateway(
+internal class Driver(
     private val topology: Topology,
     private val region: String,
     private val member: Int = 1,
@@ -485,12 +485,12 @@ internal class Gateway(
 }
 
 /** One client session in JSON Lines, used by the Python client: one request per line in, one reply per line out. */
-fun runGateway(topologyPath: Path, region: String, member: Int) {
-    Gateway(Topology.load(topologyPath), region, member).use { gateway ->
+fun runDriver(topologyPath: Path, region: String, member: Int) {
+    Driver(Topology.load(topologyPath), region, member).use { driver ->
         println("""{"ready":true}""")
         System.`in`.bufferedReader(Charsets.UTF_8).forEachLine { line ->
             val reply = try {
-                mapOf("result" to gateway.execute(json.readTree(line)))
+                mapOf("result" to driver.execute(json.readTree(line)))
             } catch (e: Exception) {
                 mapOf("error" to (e.message ?: e.javaClass.simpleName))
             }

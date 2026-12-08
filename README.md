@@ -40,7 +40,7 @@ with Client("./data/topology.json", "local") as client:
 - **[はじめに](docs/README.md):** 特徴と文書の地図
 - **[基本の概念](docs/concepts.md):** パーティション、LSN、整合性レベル
 - **[利用ガイド](docs/guides/README.md):** 構成の選び方、読み書き、SQL、Web コンソール
-- **[リファレンス](docs/reference/cli.md):** コマンド、topology.json、ゲートウェイのプロトコル、Python API
+- **[リファレンス](docs/reference/cli.md):** コマンド、topology.json、ドライバーのプロトコル、Python API
 - **[設計](docs/architecture/overview.md):** 保存形式・複製・整合性・クエリ実行のしくみ
 
 ### ドキュメントサイトを開く
@@ -60,7 +60,7 @@ uv pip install --python .local-data/zensical-venv/bin/python -r tools/docs/requi
 ```text
 storage/     RocksDB のレプリカ（アイテム、適用位置、受付記録を1つの同期バッチで保存する）
 sql/         Cosmos DB 風 SQL の構文解析と評価
-server/      kotoy コマンド（start・node・gateway・console）と Raft グループ、ゲートウェイ、Web コンソール
+server/      kotoy コマンド（start・node・driver・console）と Raft グループ、ドライバー、Web コンソール
 python/      Python クライアント（kotoydb）と統合テスト
 examples/    Jepsen 風の検査
 benchmarks/  1リージョンと複数リージョンの測定

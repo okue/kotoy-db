@@ -1,4 +1,4 @@
-"""The client: one session in one region, talking to a `kotoy gateway` child process in JSON Lines.
+"""The client: one session in one region, talking to a `kotoy driver` child process in JSON Lines.
 
     with Client("topology.json", "osaka") as client:
         orders = client.container("orders")
@@ -18,7 +18,7 @@ LEVELS = ("eventual", "prefix", "session", "bounded", "strong")
 
 
 class KotoyError(RuntimeError):
-    """The gateway refused a request (bad input, unknown container, timeout) or the session ended."""
+    """The driver refused a request (bad input, unknown container, timeout) or the session ended."""
 
 
 class WriteRejectedError(KotoyError):
@@ -33,8 +33,8 @@ class WriteRejectedError(KotoyError):
         self.results = results
 
 
-class _Gateway:
-    """JSON Lines over the stdin and stdout of a `kotoy gateway` child process."""
+class _Driver:
+    """JSON Lines over the stdin and stdout of a `kotoy driver` child process."""
 
     def __init__(self, command):
         self.closed = False
@@ -84,7 +84,7 @@ class Client:
     """A session in one region. Writes go to the write region; reads are served according to the consistency."""
 
     def __init__(self, topology, region, *, member=1, executable=None):
-        self._command = [_binary(executable), "gateway", str(topology), region, str(member)]
+        self._command = [_binary(executable), "driver", str(topology), region, str(member)]
         self.region = region
         self._connection = None
         self._lock = RLock()
@@ -93,7 +93,7 @@ class Client:
         with self._lock:
             if self._connection is not None:
                 raise KotoyError("client already open")
-            self._connection = _Gateway(self._command)
+            self._connection = _Driver(self._command)
         return self
 
     def __exit__(self, *exc):

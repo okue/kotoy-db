@@ -1,7 +1,7 @@
 package kotoy.console
 
 import com.fasterxml.jackson.databind.JsonNode
-import kotoy.gateway.Gateway
+import kotoy.driver.Driver
 import kotoy.partition.GroupClient
 import kotoy.topology.*
 import com.fasterxml.jackson.databind.node.ObjectNode
@@ -16,7 +16,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 
-/** Item operations the console passes to a region's gateway. Account-level ones such as `ready` stay out. */
+/** Item operations the console passes to a region's driver. Account-level ones such as `ready` stay out. */
 private val OPERATIONS = setOf("create", "upsert", "replace", "delete", "batch", "read", "read_partition", "query",
     "session", "clear_session")
 
@@ -34,16 +34,16 @@ internal interface ProcessControl {
 
 /**
  * Looks at an account from outside: every member of every group, the change feed, and item operations
- * through the gateway of any region. It runs no Raft member itself.
+ * through the driver of any region. It runs no Raft member itself.
  */
 internal class Console(private val topology: Topology, private val control: ProcessControl? = null) : AutoCloseable {
-    private val gateways = HashMap<String, Gateway>()
+    private val drivers = HashMap<String, Driver>()
     private val probes = HashMap<Pair<Int, String>, GroupClient>()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
 
-    /** One gateway per region, shared by every browser tab, so each region keeps one session token. */
+    /** One driver per region, shared by every browser tab, so each region keeps one session token. */
     @Synchronized
-    private fun gateway(region: String) = gateways.getOrPut(region) { Gateway(topology, region) }
+    private fun driver(region: String) = drivers.getOrPut(region) { Driver(topology, region) }
 
     /** No retries and a short timeout: a member that does not answer at once is shown as unreachable. */
     @Synchronized
@@ -135,7 +135,7 @@ internal class Console(private val topology: Topology, private val control: Proc
         }.toList(),
     )
 
-    /** Runs one item operation through the gateway of `region`, and times it as that region's client sees it. */
+    /** Runs one item operation through the driver of `region`, and times it as that region's client sees it. */
     fun execute(body: JsonNode): Map<String, Any?> {
         val region = body.string("region")
         require(region in topology.regions) { "Unknown region $region" }
@@ -143,8 +143,8 @@ internal class Console(private val topology: Topology, private val control: Proc
         val op = command.string("op")
         require(op in OPERATIONS) { "Unknown operation $op" }
         val started = System.nanoTime()
-        val (result, trace) = if (body.path("trace").asBoolean()) gateway(region).traced(command)
-            else gateway(region).execute(command) to null
+        val (result, trace) = if (body.path("trace").asBoolean()) driver(region).traced(command)
+            else driver(region).execute(command) to null
         val elapsed = (System.nanoTime() - started) / 1_000_000.0
         return mapOf("region" to region, "partition" to partitionOf(command), "result" to result, "elapsedMs" to elapsed) +
             (trace?.let { mapOf("trace" to mapOf("start" to it.start, "end" to it.start + elapsed, "steps" to it.steps())) } ?: emptyMap())
@@ -183,7 +183,7 @@ internal class Console(private val topology: Topology, private val control: Proc
     @Synchronized
     override fun close() {
         executor.shutdownNow()
-        gateways.values.forEach(Gateway::close)
+        drivers.values.forEach(Driver::close)
         probes.values.forEach(GroupClient::close)
     }
 }
