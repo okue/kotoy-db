@@ -8,7 +8,6 @@ import kotoy.partition.stamp
 import kotoy.sql.Query
 import kotoy.topology.*
 import java.io.IOException
-import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
@@ -63,14 +62,20 @@ private fun summary(reply: JsonNode): Map<String, Any?> {
  *
  * The write region learns what every other region has applied from their acknowledgements, so the driver
  * only ever waits on the write region.
+ *
+ * The driver follows the account's topology as it is now ([topologies]): after a failover it
+ * sends writes to the new write region, and after a membership change it asks the new members. A write
+ * that reaches a region which is no longer (or not yet) the write region is refused there and sent again.
  */
 internal class Driver(
-    private val topology: Topology,
+    private val topologies: TopologySource,
     private val region: String,
-    private val member: Int = 1,
+    /** The member reads start from; null for the region's first member. */
+    private val member: Int? = null,
 ) : AutoCloseable {
+    private val topology: Topology get() = topologies.current()
     private val wan = Wan(topology, region)
-    private val clients = HashMap<Pair<Int, String>, GroupClient>()
+    private val clients = HashMap<Pair<Int, String>, Pair<GroupSpec, GroupClient>>()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
 
     /** Session token: the highest LSN this session wrote or read, per physical partition. */
@@ -78,12 +83,18 @@ internal class Driver(
 
     init {
         require(region in topology.regions) { "Unknown region $region" }
-        require(member in 1..topology.members) { "Member must be between 1 and ${topology.members}" }
+        require(member == null || member in topology.members(region)) { "Region $region has no member $member" }
     }
 
+    /** The member to start from in [target]: the chosen one while it belongs, else the first. */
+    private fun home(target: String): Int = topology.members(target).let { members -> member?.takeIf { it in members } ?: members.first() }
+
+    /** A client of one group, rebuilt when the group's members change. */
     @Synchronized
-    private fun client(partition: Int, target: String) = clients.getOrPut(partition to target) {
-        GroupClient(topology.group(partition, target).group(member), member)
+    private fun client(partition: Int, target: String): GroupClient {
+        val spec = topology.group(partition, target)
+        clients[partition to target]?.let { (known, client) -> if (known == spec) return client else client.close() }
+        return GroupClient(spec.group(), home(target), route = region to target).also { clients[partition to target] = spec to it }
     }
 
     private fun command(op: String): ObjectNode = json.createObjectNode().put("op", op)
@@ -132,9 +143,11 @@ internal class Driver(
      */
     private fun readOrder(partition: Int, target: String, first: Int): List<Int> {
         val now = System.nanoTime()
-        val avoided = (1..topology.members).filter { (suspects[Triple(partition, target, it)] ?: now) > now }
+        val members = topology.members(target)
+        val avoided = members.filter { (suspects[Triple(partition, target, it)] ?: now) > now }
         if (avoided.isNotEmpty()) note("avoid", "partition" to partition, "region" to target, "members" to avoided)
-        return (0 until topology.members).map { (first - 1 + it) % topology.members + 1 }.sortedBy { it in avoided }
+        val offset = members.indexOf(first).coerceAtLeast(0)
+        return members.indices.map { members[(offset + it) % members.size] }.sortedBy { it in avoided }
     }
 
     /** Reads from one member of [target]; a failure marks it to be tried last for a while. */
@@ -194,8 +207,9 @@ internal class Driver(
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(topology.strongTimeoutMs)
         val request = command("doc_status").put("min_global", lsn).put("wait_ms", 1000)
         while (true) {
+            val writer = topology.writeRegion(partition)
             val global = try {
-                readMember(partition, topology.writeRegion(partition), member, request).get("global").longValue()
+                readMember(partition, writer, home(writer), request).get("global").longValue()
             } catch (_: IOException) {
                 Thread.sleep(50)
                 -1L
@@ -235,20 +249,50 @@ internal class Driver(
             op.doc?.let { node.put("doc", json.writeValueAsString(it)) }
             op.ifMatch?.let { node.put("if_match", it) }
         }
-        request.putArray("regions").apply { topology.replicaRegions(partition).forEach(::add) }
         if (topology.consistency == "bounded") {
             request.putObject("bound").put("versions", topology.boundedVersions)
                 .put("millis", (topology.boundedSeconds * 1000).toLong())
         }
         // The write region refuses a bounded write while some region lags too far; retry until it catches up.
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(topology.throttleTimeoutMs)
+        val throttleDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(topology.throttleTimeoutMs)
+        // A failover takes a few seconds: meanwhile the old write region refuses or does not answer.
+        val moveDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        /** A later epoch and its write region, as a member reported it before topology.json shows it. */
+        var learned: Pair<Long, String>? = null
         var result: JsonNode
         while (true) {
-            request.put("ts", System.currentTimeMillis())
-            result = submit(partition, topology.writeRegion(partition), request).get("result")
-            if (result.string("status") != "throttled" || System.nanoTime() >= deadline) break
-            note("retry", "reason" to "throttled", "lag" to result.get("lag")?.let { json.treeToValue(it, Any::class.java) })
-            Thread.sleep(20)
+            val current = topology
+            var (epoch, writer) = current.epoch(partition) to current.writeRegion(partition)
+            learned?.let { (later, where) -> if (later > epoch) { epoch = later; writer = where } }
+            request.put("epoch", epoch).put("ts", System.currentTimeMillis())
+            request.putArray("regions").apply { current.regions.filter { it != writer }.forEach(::add) }
+            result = try {
+                submit(partition, writer, request).get("result")
+            } catch (e: IOException) {
+                if (System.nanoTime() >= moveDeadline) throw e
+                // The write region may be down; a failover names another one. The same request ID keeps it once.
+                note("retry", "reason" to "unreachable", "region" to writer, "partition" to partition)
+                Thread.sleep(200)
+                topologies.refresh()
+                continue
+            }
+            val status = result.string("status")
+            if (status == "throttled" && System.nanoTime() < throttleDeadline) {
+                note("retry", "reason" to "throttled", "lag" to result.get("lag")?.let { json.treeToValue(it, Any::class.java) })
+                Thread.sleep(20)
+                continue
+            }
+            // no_lease: the write region waits for the control plane to confirm it, or a failover is under way.
+            if (status in setOf("not_write_region", "fenced", "no_lease") && System.nanoTime() < moveDeadline) {
+                val later = result.path("epoch").asLong()
+                val where = result.path("writer").textValue()
+                if (status == "not_write_region" && later > epoch && where != null) learned = later to where
+                else Thread.sleep(50)
+                note("retry", "reason" to status, "region" to writer, "epoch" to epoch, "partition" to partition)
+                topologies.refresh()
+                continue
+            }
+            break
         }
         val status = result.string("status")
         if (status != "ok") return mapOf("status" to status, "results" to result.get("results"), "lag" to result.get("lag"))
@@ -278,8 +322,8 @@ internal class Driver(
             }
             "bounded" -> submit(partition, region, request)
             "session" -> sessionRead(partition, request)
-            "prefix" -> readMember(partition, region, preferred ?: member, request)
-            else -> readMember(partition, region, preferred ?: Random.nextInt(1, topology.members + 1), request)
+            "prefix" -> readMember(partition, region, preferred ?: home(region), request)
+            else -> readMember(partition, region, preferred ?: topology.members(region).random(), request)
         }
         observe(partition, reply.get("lsn").longValue())
         return reply
@@ -290,7 +334,7 @@ internal class Driver(
         val bounded = request.deepCopy().put("min_lsn", minimum)
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         while (System.nanoTime() < deadline) {
-            for (target in readOrder(partition, region, member)) {
+            for (target in readOrder(partition, region, home(region))) {
                 val reply = try {
                     readFrom(partition, region, target, bounded)
                 } catch (_: IOException) {
@@ -341,7 +385,7 @@ internal class Driver(
         cmd.get("request_id")?.takeUnless { it.isNull }?.let { UUID.fromString(it.textValue()) } ?: UUID.randomUUID()
 
     private fun preferred(cmd: JsonNode): Int? = cmd.get("member")?.takeUnless { it.isNull }?.intValue()?.also {
-        require(it in 1..topology.members) { "Member must be between 1 and ${topology.members}" }
+        require(it in topology.members(region)) { "Region $region has no member $it" }
     }
 
     private fun level(cmd: JsonNode) = cmd.get("consistency")?.takeUnless { it.isNull }?.textValue() ?: topology.consistency
@@ -438,6 +482,9 @@ internal class Driver(
         return mapOf("items" to query.finish(matched, parameters), "partitionKey" to partitionKey,
             "partitions" to replies.associate { (partition, reply) -> partition.toString() to reply.path("lsn").asLong() },
             "members" to replies.associate { (partition, reply) -> partition.toString() to reply.path("member").asInt() },
+            // Per partition: the indexed path that found the candidates (null: a scan), and how many items it read.
+            "indexes" to replies.associate { (partition, reply) -> partition.toString() to reply.path("index").textValue() },
+            "scanned" to replies.associate { (partition, reply) -> partition.toString() to reply.path("scanned").asInt() },
             "session" to sessionToken())
     }
 
@@ -446,7 +493,7 @@ internal class Driver(
         topology.regions.map { target ->
             {
                 val state: Any = try {
-                    readMember(partition, target, member, command("doc_status"))
+                    readMember(partition, target, home(target), command("doc_status"))
                 } catch (e: IOException) {
                     mapOf("error" to (e.message ?: "unreachable"))
                 }
@@ -479,14 +526,17 @@ internal class Driver(
     @Synchronized
     override fun close() {
         executor.shutdownNow()
-        clients.values.forEach(GroupClient::close)
+        clients.values.forEach { it.second.close() }
         clients.clear()
     }
 }
 
-/** One client session in JSON Lines, used by the Python client: one request per line in, one reply per line out. */
-fun runDriver(topologyPath: Path, region: String, member: Int) {
-    Driver(Topology.load(topologyPath), region, member).use { driver ->
+/**
+ * One client session in JSON Lines, used by the Python client: one request per line in, one reply per line out.
+ * [location] is a `topology.json` or a control plane's URL.
+ */
+fun runDriver(location: String, region: String, member: Int?) {
+    Driver(TopologySource.open(location, home = region), region, member).use { driver ->
         println("""{"ready":true}""")
         System.`in`.bufferedReader(Charsets.UTF_8).forEachLine { line ->
             val reply = try {

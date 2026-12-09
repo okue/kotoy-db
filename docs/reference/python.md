@@ -1,16 +1,16 @@
 # Python API
 
-`python/kotoydb` は標準ライブラリだけで動きます。`PYTHONPATH=python` で読み込みます。使い方は [Python から読み書きする](../guides/python.md)にあります。
+`python/kotoydb` は標準ライブラリーだけで動きます。`PYTHONPATH=python` で読み込みます。使い方は [Python から読み書きする](../guides/python.md)にあります。
 
 ```python
-from kotoydb import Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
+from kotoydb import Account, Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
 ```
 
 ## Client
 
-`Client(topology, region, *, member=1, executable=None)`
+`Client(topology, region, *, member=None, token=None, executable=None)`
 
-1つのリージョンの1セッション。`with` で入ると `kotoy driver` を子プロセスとして起動し、抜けると止めます。要求はロックで1件ずつ送ります。
+1つのリージョンの1セッション。`with` で入ると `kotoy driver` を子プロセスとして起動し、抜けると止めます。要求はロックで1件ずつ送ります。`topology` は `topology.json` のパスか、コントロールプレーンの URL（`http://ctl:8080/`）です。`token` はコントロールプレーンのトークンで、省くと環境変数 `KOTOY_TOKEN` を使います。
 
 | メンバー | 内容 |
 | --- | --- |
@@ -21,7 +21,7 @@ from kotoydb import Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
 | `wait_ready(timeout=60)` | 全リージョンの全グループにリーダーが立つまで待つ |
 | `region` | このセッションのリージョン |
 
-`member` は、ドライバーが最初に問い合わせるメンバーです。`executable` は `kotoy` コマンドの場所で、省くと環境変数 `KOTOY_BIN`、`PATH` 上の `kotoy`、`server/build/install/kotoy/bin/kotoy` の順に探します。
+`member` は、ドライバーが最初に問い合わせるメンバーです。省くとそのリージョンの最初のメンバーです。`executable` は `kotoy` コマンドの場所で、省くと環境変数 `KOTOY_BIN`、`PATH` 上の `kotoy`、`server/build/install/kotoy/bin/kotoy` の順に探します。
 
 ## Container
 
@@ -61,20 +61,45 @@ from kotoydb import Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
 | 名前 | 内容 |
 | --- | --- |
 | `KotoyError` | ドライバーが要求を受け付けなかった、時間切れ、セッションが閉じた |
-| `WriteRejectedError(KotoyError)` | 書き込みが拒否された。`status`（`conflict`、`not_found`、`precondition_failed`、`throttled`、`not_write_region`）と `results`（操作ごとの判定） |
+| `WriteRejectedError(KotoyError)` | 書き込みが拒否された。`status`（`conflict`、`not_found`、`precondition_failed`、`throttled`）と `results`（操作ごとの判定）。書き込みリージョンの移動中に起きる `not_write_region`・`fenced`・`no_lease` は、ドライバーが 30 秒再試行するので通常は届かない |
 | `LEVELS` | `("eventual", "prefix", "session", "bounded", "strong")`。弱い順 |
+
+## Account
+
+`Account(url, *, token=None, executable=None)`
+
+コントロールプレーン（`kotoy control` か `kotoy start`）の URL で表されるアカウントです。プロセスは起動しません。`url` は1つの URL、URL のリスト、カンマで区切った文字列のどれかです。`token` を省くと環境変数 `KOTOY_TOKEN` を使います。[複数のホストで動かす](../guides/multi-host.md)
+
+- **レプリカを渡り歩く:** 答えないレプリカは飛ばして次へ送ります。リーダーだけが受け付ける操作（フェイルオーバー、メンバーの変更）をほかのレプリカに送ると、返ってきたリーダーの URL へ送り直します。
+
+| メンバー | 内容 |
+| --- | --- |
+| `client(region, **options)` | そのリージョンの `Client`。知っている全 URL とトークンを渡す |
+| `console()` | いま話しかけているレプリカの URL |
+| `urls()` | 知っている全 URL をカンマで並べた文字列（`kotoy node` と `kotoy driver` の `ACCOUNT` の形） |
+| `replicas()` | コントロールプレーンのレプリカ。`{"id", "site", "url", "leader", "self"}` のリスト |
+| `write_region(partition=0)`・`epoch(partition=0)`・`members_of(region)` | いまの書き込みリージョン、epoch、メンバー番号（`GET /api/topology` から読む）。`members_of` は、まだ加わっていないメンバーも含む |
+| `failover(partition, region, force=False)` | 書き込みリージョンを移す。`{"from", "to", "epoch", "start", "startedAt", "undone", "pending"}` を返す |
+| `add_member(region, host=None)` | メンバーを追加して番号を返す。`kotoy control` では `host`（`"10.0.0.4"` か `"10.0.0.4:7100"`）が要り、記録だけしてすぐ返る。そのホストで `kotoy node` を起動すると加わる |
+| `joined(region, member)` | そのメンバーが、リージョンの全グループの構成に入ったか |
+| `remove_member(region, member)` | メンバーを外す。`kotoy start` はプロセスを止めてデータを消す。`kotoy control` では、外されたメンバーが自分で終わり、データを残す |
+| `replace_member(region, member)` | 新しいメンバーを追加してから `member` を外す。新しい番号を返す。`kotoy start` だけ |
+| `snapshot()`・`events()`・`lost_writes(partition, region)` | スナップショットを作る、コントロールプレーンの出来事、強制フェイルオーバーで取り消した書き込み |
+| `token`・`binary` | トークン、`kotoy` の場所 |
+
+失敗すると `KotoyError` を送出します。
 
 ## LocalAccount
 
-`LocalAccount(directory, *, regions=("tokyo", "osaka"), write_region=None, write_regions=None, partitions=2, members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0), throttle_timeout_ms=10000, strong_timeout_ms=10000, console_port=0, executable=None)`
+`LocalAccount(directory, *, regions=("tokyo", "osaka"), write_region=None, write_regions=None, partitions=2, members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0), throttle_timeout_ms=10000, strong_timeout_ms=10000, auto_failover=None, feed_retention=1000, snapshot_entries=10000, console_port=0, token=None, executable=None)`
 
-`topology.json` を書き出し、`kotoy start` でアカウントを起動します。引数の意味は[構成を選んで起動する](../guides/README.md#localaccount-の引数)にあります。`with` で入ると `start()`、抜けると `stop()` を呼びます。
+`Account` のサブクラスです。`topology.json` を書き出し、`kotoy start` でアカウントを起動します。全メンバーはループバックで待ち受けます。`token` を渡すか `KOTOY_TOKEN` があると、コンソールの API はトークンを求めます。引数の意味は[構成を選んで起動する](../guides/README.md#localaccount-の引数)にあります。`containers` の値は、パーティションキーのパス（`"/customerId"`）か、`{"partitionKey": "/customerId", "indexes": ["/status"]}` です。`auto_failover` は自動フェイルオーバーまでの秒数です。`with` で入ると `start()`、抜けると `stop()` を呼びます。
 
 | メンバー | 内容 |
 | --- | --- |
 | `start(timeout=90)` | `kotoy start` を実行し、全グループにリーダーが立つまで待つ。出力は `logs/start.log` |
 | `stop()` | `kotoy start` を止める。全メンバーも止まる |
-| `client(region, **options)` | そのリージョンの `Client`。`options` は `member` など |
+| `client(region, **options)` | そのリージョンの `Client`。`topology.json` のパスを渡す。`options` は `member` など |
 | `start_node(region, member)` | メンバーのプロセスを起動する。動いていれば何もしない。起動の完了は待たない。ログのパスを返す |
 | `stop_node(region, member)` | 強制終了する |
 | `pause_node(region, member)` | SIGSTOP で凍結する |
@@ -82,10 +107,19 @@ from kotoydb import Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
 | `node_states()` | `{"tokyo/1": "running" \| "paused" \| "stopped", ...}` |
 | `console()` | Web コンソールの URL を返す |
 | `topology(name="topology.json", **changes)` | 設定を書き出してパスを返す。`changes` で項目を上書きした別ファイルを作れる |
-| `write_region(partition=0)` | その物理パーティションの書き込みリージョン |
-| `path`・`spec`・`regions`・`members`・`binary` | 設定ファイルのパス、設定の内容、リージョン、メンバー数、`kotoy` の場所 |
+| `write_region(partition=0)` | その物理パーティションのいまの書き込みリージョン（`topology.json` を直接読むので、止まっていても使える） |
+| `epoch(partition=0)` | その物理パーティションのいまの epoch（フェイルオーバーの回数） |
+| `members_of(region)` | そのリージョンのいまのメンバー番号のリスト |
+| `failover(partition, region, force=False)` | 書き込みリージョンを移す。`force=False` は計画フェイルオーバー。`{"from", "to", "epoch", "start", "startedAt", "undone", "pending"}` を返す |
+| `add_member(region)` | メンバーを追加し、加わったら番号を返す（`host` は渡さない） |
+| `remove_member(region, member)` | メンバーを外し、プロセスを止めてデータを消す |
+| `replace_member(region, member)` | 新しいメンバーを追加してから `member` を外す。新しい番号を返す |
+| `snapshot()` | 全メンバーにスナップショットを作らせる。メンバーごとのスナップショット位置のリストを返す |
+| `events()` | コントロールプレーンの出来事（フェイルオーバー、復帰、メンバーの変更）。古い順 |
+| `lost_writes(partition, region)` | 強制フェイルオーバーでそのリージョンが取り消した書き込み |
+| `path`・`spec`・`regions`・`members`・`binary` | 設定ファイルのパス、作成時の設定、リージョン、作成時のメンバー数、`kotoy` の場所 |
 
-`stop_node` などのメンバーの操作は、`kotoy start` のコンソールの `POST /api/processes` を呼びます。失敗すると `KotoyError` を送出します（止まっているメンバーの一時停止など）。
+`stop_node` などのメンバーの操作、フェイルオーバー、メンバーの変更は、`kotoy start` の HTTP API（`/api/processes`、`/api/failover`、`/api/members` など）を呼びます。失敗すると `KotoyError` を送出します（止まっているメンバーの一時停止など）。
 
 ## jepsen
 

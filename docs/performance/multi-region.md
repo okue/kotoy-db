@@ -4,7 +4,7 @@ multi region の3リージョン構成で、整合性レベルごとの読み書
 
 ## 再現手順
 
-JDK 25 と Python 3.9 以降を使い、リポジトリのルートで実行する。[測定スクリプト](../../benchmarks/multi_region.py)
+JDK 25 と Python 3.9 以降を使い、リポジトリーのルートで実行する。[測定スクリプト](../../benchmarks/multi_region.py)
 
 ```sh
 ./gradlew :server:installDist

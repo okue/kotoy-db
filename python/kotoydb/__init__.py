@@ -8,7 +8,8 @@
             orders.upsert_item({"id": "o1", "customerId": "c1", "total": 30})
             orders.query_items("SELECT * FROM c WHERE c.total > 10")
 """
+from .account import Account
 from .client import LEVELS, Client, KotoyError, WriteRejectedError
 from .local import LocalAccount
 
-__all__ = ["Client", "KotoyError", "LEVELS", "LocalAccount", "WriteRejectedError"]
+__all__ = ["Account", "Client", "KotoyError", "LEVELS", "LocalAccount", "WriteRejectedError"]

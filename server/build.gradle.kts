@@ -28,6 +28,6 @@ val pythonTests by tasks.registering(Exec::class) {
     workingDir(rootProject.file("python"))
     environment("KOTOY_BIN", layout.buildDirectory.file("install/kotoy/bin/kotoy").get().asFile)
     environment("PYTHONDONTWRITEBYTECODE", "1")
-    commandLine("python3", "-m", "unittest", "test_client", "test_jepsen")
+    commandLine("python3", "-m", "unittest", "test_client", "test_operations", "test_control", "test_partition", "test_jepsen")
 }
 tasks.check { dependsOn(pythonTests) }

@@ -3,10 +3,8 @@ package kotoy.partition
 import org.apache.ratis.conf.RaftProperties
 import org.apache.ratis.grpc.GrpcConfigKeys
 import kotoy.storage.RocksReplica
-import kotoy.topology.localGroup
-import org.apache.ratis.protocol.RaftGroup
-import org.apache.ratis.protocol.RaftGroupId
-import org.apache.ratis.protocol.RaftPeer
+import kotoy.topology.raftGroup
+import kotoy.topology.splitAddress
 import org.apache.ratis.protocol.RaftPeerId
 import org.apache.ratis.server.RaftServer
 import org.apache.ratis.server.RaftServerConfigKeys
@@ -16,19 +14,44 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.util.UUID
 
-/** Starts one member. The directory must be empty or hold the same group, member and ports. */
-internal fun startMember(directory: Path, groupId: UUID, member: Int, ports: List<Int>, parameters: org.apache.ratis.conf.Parameters? = null,
-    properties: RaftProperties = RaftProperties()): RaftServer {
-    val group = localGroup(groupId, member, ports)
+/** What every member of an account applies the same way: indexed paths and how much history to keep. */
+internal data class PartitionOptions(
+    /** Container name to the paths it indexes. */
+    val indexes: Map<String, List<String>> = emptyMap(),
+    /** Change feed entries kept besides those some region has yet to apply. */
+    val feedRetention: Long = 1_000,
+    /** Log entries after which the member snapshots its state and drops the log before it. */
+    val snapshotEntries: Long = 10_000,
+    /** Whether a write region accepts writes only under a lease from the control plane (automatic failover). */
+    val leases: Boolean = false,
+)
+
+/** The log is dropped a segment at a time once a snapshot covers it; small segments let it go sooner. */
+internal fun memberProperties() = RaftProperties().also {
+    RaftServerConfigKeys.Log.setSegmentSizeMax(it, org.apache.ratis.util.SizeInBytes.valueOf("1MB"))
+}
+
+/**
+ * Starts one member. [addresses] lists the group's members (`host:port`) as this member first knows them;
+ * once it has joined, the group's own configuration in the log decides who belongs. The directory must be
+ * empty or hold the same group and member at the same address. The member listens on the port of its
+ * address, on [bind] if given (such as 0.0.0.0 behind NAT), else on the host of its address.
+ */
+internal fun startMember(directory: Path, groupId: UUID, member: Int, addresses: Map<Int, String>,
+    options: PartitionOptions = PartitionOptions(), parameters: org.apache.ratis.conf.Parameters? = null,
+    properties: RaftProperties = memberProperties(), bind: String? = null): RaftServer {
+    val address = requireNotNull(addresses[member]) { "Member $member has no address" }
+    val (host, port) = splitAddress(address)
+    val group = raftGroup(groupId, addresses)
     Files.createDirectories(directory)
-    val identity = directory.resolve("kotoy-raft-v1")
-    val configuration = "$groupId\n$member\n${ports.joinToString(",")}\n"
+    val identity = directory.resolve("kotoy-raft-v3")
+    val configuration = "$groupId\n$member\n$address\n"
     val newMember = Files.list(directory).use { it.findAny().isEmpty }
     if (newMember) {
         Files.writeString(identity, configuration, CREATE_NEW)
     }
     require(Files.isRegularFile(identity) && Files.readString(identity) == configuration) {
-        "Expected an empty directory or the same Raft group, member and ports"
+        "Expected an empty directory or the same Raft group and member at the same address ($address)"
     }
     RaftServerConfigKeys.setStorageDir(properties, listOf(directory.resolve("log").toFile()))
     RaftServerConfigKeys.Log.Appender.setInstallSnapshotEnabled(properties, true)
@@ -36,12 +59,14 @@ internal fun startMember(directory: Path, groupId: UUID, member: Int, ports: Lis
     RaftServerConfigKeys.Log.setPurgePreservationLogNum(properties, 0)
     RaftServerConfigKeys.Log.setPurgeGap(properties, 1)
     RaftServerConfigKeys.Snapshot.setCreationGap(properties, 1)
-    GrpcConfigKeys.Server.setHost(properties, "127.0.0.1")
-    GrpcConfigKeys.Server.setPort(properties, ports[member - 1])
+    RaftServerConfigKeys.Snapshot.setAutoTriggerEnabled(properties, true)
+    RaftServerConfigKeys.Snapshot.setAutoTriggerThreshold(properties, options.snapshotEntries)
+    GrpcConfigKeys.Server.setHost(properties, bind ?: host)
+    GrpcConfigKeys.Server.setPort(properties, port)
     val server = RaftServer.newBuilder().setServerId(RaftPeerId.valueOf("n$member"))
         .setGroup(group).setParameters(parameters)
         .setOption(if (newMember) RaftStorage.StartupOption.FORMAT else RaftStorage.StartupOption.RECOVER)
-        .setProperties(properties).setStateMachine(PartitionStateMachine { ReplicaSnapshots(directory, RocksReplica::open) }).build()
+        .setProperties(properties).setStateMachine(PartitionStateMachine(options) { ReplicaSnapshots(directory, RocksReplica::open) }).build()
     try {
         server.start()
         return server

@@ -1,6 +1,6 @@
 """The client: one session in one region, talking to a `kotoy driver` child process in JSON Lines.
 
-    with Client("topology.json", "osaka") as client:
+    with Client("http://10.0.0.5:8080/", "osaka", token="...") as client:  # or Client("topology.json", "osaka")
         orders = client.container("orders")
         orders.create_item({"id": "o1", "customerId": "c1", "total": 30})
         orders.read_item("o1", "c1", consistency="eventual")
@@ -22,7 +22,8 @@ class KotoyError(RuntimeError):
 
 
 class WriteRejectedError(KotoyError):
-    """A write was rejected: conflict, not_found, precondition_failed, throttled or not_write_region.
+    """A write was rejected: conflict, not_found, precondition_failed, throttled, not_write_region, fenced or
+    no_lease (the write region could not reach the control plane's majority to confirm it still writes).
 
     status holds the reason, and results the outcome of every operation of the request.
     """
@@ -36,12 +37,12 @@ class WriteRejectedError(KotoyError):
 class _Driver:
     """JSON Lines over the stdin and stdout of a `kotoy driver` child process."""
 
-    def __init__(self, command):
+    def __init__(self, command, env=None):
         self.closed = False
         self._resources = ExitStack()
         try:
             proc = self._resources.enter_context(subprocess.Popen(
-                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"))
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", env=env))
             self._reader, self._writer = proc.stdout, proc.stdin
             if self._read() != {"ready": True}:
                 raise KotoyError("unexpected startup response")
@@ -81,10 +82,15 @@ def _binary(executable):
 
 
 class Client:
-    """A session in one region. Writes go to the write region; reads are served according to the consistency."""
+    """A session in one region. Writes go to the write region; reads are served according to the consistency.
 
-    def __init__(self, topology, region, *, member=1, executable=None):
-        self._command = [_binary(executable), "driver", str(topology), region, str(member)]
+    topology is the account's control plane URL (http://HOST:PORT/), whose API the driver follows, or the path
+    of its topology.json on this machine. token is the control plane's API token; by default KOTOY_TOKEN.
+    """
+
+    def __init__(self, topology, region, *, member=None, token=None, executable=None):
+        self._command = [_binary(executable), "driver", str(topology), region] + ([str(member)] if member else [])
+        self._env = {**os.environ, "KOTOY_TOKEN": token} if token else None
         self.region = region
         self._connection = None
         self._lock = RLock()
@@ -93,7 +99,7 @@ class Client:
         with self._lock:
             if self._connection is not None:
                 raise KotoyError("client already open")
-            self._connection = _Driver(self._command)
+            self._connection = _Driver(self._command, self._env)
         return self
 
     def __exit__(self, *exc):

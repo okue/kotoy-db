@@ -5,14 +5,14 @@
             client.container("orders").upsert_item({"id": "o1", "customerId": "c1", "total": 30})
 """
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
 import time
-import urllib.error
-import urllib.request
 from uuid import uuid4
 
+from .account import Account
 from .client import Client, KotoyError, _binary
 
 
@@ -27,28 +27,34 @@ def _free_ports(count):
             sock.close()
 
 
-class LocalAccount:
+class LocalAccount(Account):
     """Writes the account's topology.json and runs it with `kotoy start`, which owns the member processes.
 
     rtt_ms maps "regionA/regionB" to a simulated round trip in milliseconds for calls between regions.
     write_regions gives the partitions their write regions in turn (p0 the first, p1 the second, ...), so that
     each region commits the writes of its own partitions; by default write_region (the first region) commits all.
     members is 3 (each group tolerates one failure) or 1: one region with one member is the standalone shape.
+    containers maps a container name to its partition key path, or to a dict with "partitionKey" and the
+    "indexes" (paths) to keep in a secondary index. auto_failover is how many seconds a write region may have
+    no working leader before another region takes over its partitions (None: only on request).
     A directory that already holds a topology.json is reopened with that topology, and the shape arguments
-    (regions, partitions, members and the rest) are ignored, because its groups and ports are fixed.
+    (regions, partitions, members and the rest) are ignored, because its groups and addresses are fixed.
+    Every member listens on loopback; clients run on this host and read topology.json directly.
     """
 
     def __init__(self, directory, *, regions=("tokyo", "osaka"), write_region=None, write_regions=None, partitions=2,
                  members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0),
-                 throttle_timeout_ms=10000, strong_timeout_ms=10000, console_port=0, executable=None):
+                 throttle_timeout_ms=10000, strong_timeout_ms=10000, auto_failover=None, feed_retention=1000,
+                 snapshot_entries=10000, console_port=0, token=None, executable=None):
         self.directory = Path(directory)
         self.binary = _binary(executable)
+        self.token = token or os.environ.get("KOTOY_TOKEN") or None
         self.console_port = console_port
         existing = self.directory / "topology.json"
         if existing.exists():
             self.spec = json.loads(existing.read_text())
             self.regions = list(self.spec["regions"])
-            self.members = len(self.spec["partitions"][0][self.regions[0]]["ports"])
+            self.members = len(self.spec["partitions"][0][self.regions[0]]["members"])
         else:
             if members not in (1, 3):
                 raise ValueError("members must be 1 or 3")
@@ -65,27 +71,33 @@ class LocalAccount:
                 boundedStaleness=dict(versions=bounded_staleness[0], seconds=bounded_staleness[1]),
                 throttleTimeoutMs=throttle_timeout_ms,
                 strongTimeoutMs=strong_timeout_ms,
+                feedRetention=feed_retention,
+                snapshotEntries=snapshot_entries,
                 simulatedRttMs=dict(rtt_ms or {}),
-                containers={name: dict(partitionKey=path) for name, path in
+                containers={name: spec if isinstance(spec, dict) else dict(partitionKey=spec) for name, spec in
                             (containers or {"orders": "/customerId"}).items()},
-                partitions=[dict(writeRegion=writers[p % len(writers)],
-                                 **{region: dict(group=str(uuid4()), ports=[next(ports) for _ in range(members)])
+                partitions=[dict(writeRegion=writers[p % len(writers)], epoch=0,
+                                 **{region: dict(group=str(uuid4()),
+                                                 members={str(m): f"127.0.0.1:{next(ports)}" for m in range(1, members + 1)})
                                     for region in self.regions}) for p in range(partitions)],
             )
+            if auto_failover is not None:
+                self.spec["automaticFailover"] = dict(afterMs=int(auto_failover * 1000))
         self.path = self.topology()
         self._process = None
         self._console = None
+
+    def _live(self):
+        """The topology as kotoy start keeps it: failovers and membership changes rewrite topology.json."""
+        path = self.directory / "topology.json"
+        return json.loads(path.read_text()) if path.exists() else self.spec
 
     def topology(self, name="topology.json", **changes):
         """Write the topology, optionally with changed settings such as consistency, and return its path."""
         self.directory.mkdir(parents=True, exist_ok=True)
         path = self.directory / name
-        path.write_text(json.dumps({**self.spec, **changes}, indent=2))
+        path.write_text(json.dumps({**self._live(), **changes}, indent=2))
         return path
-
-    def write_region(self, partition=0):
-        """The region that commits the writes of a physical partition."""
-        return self.spec["partitions"][partition].get("writeRegion", self.spec["writeRegion"])
 
     def client(self, region, **options):
         return Client(self.path, region, executable=self.binary, **options)
@@ -97,10 +109,11 @@ class LocalAccount:
         log = self.directory / "logs" / "start.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         offset = log.stat().st_size if log.exists() else 0
+        env = {**os.environ, "KOTOY_TOKEN": self.token} if self.token else None
         with open(log, "ab") as output:
             self._process = subprocess.Popen(
-                [self.binary, "start", str(self.directory), "--console-port", str(self.console_port)],
-                stdout=output, stderr=subprocess.STDOUT)
+                [self.binary, "start", str(self.directory), "--listen", f"127.0.0.1:{self.console_port}"],
+                stdout=output, stderr=subprocess.STDOUT, env=env)
         deadline = time.monotonic() + timeout
         while True:
             with open(log, "rb") as output:
@@ -120,16 +133,11 @@ class LocalAccount:
             raise KotoyError("the account is not running")
         return self._console
 
+    def _known(self):
+        return [self.console()]
+
     def _processes(self, body=None):
-        request = urllib.request.Request(
-            self.console() + "api/processes", method="POST" if body else "GET",
-            data=json.dumps(body).encode() if body else None, headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                return json.loads(response.read())["processes"]
-        except urllib.error.HTTPError as e:
-            with e:
-                raise KotoyError(json.loads(e.read()).get("error", str(e))) from None
+        return self._api("processes", body)["processes"]
 
     def _act(self, action, region, member):
         return self._processes(dict(region=region, member=member, action=action))

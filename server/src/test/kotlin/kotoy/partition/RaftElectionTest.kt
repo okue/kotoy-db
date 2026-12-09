@@ -3,7 +3,7 @@ package kotoy.partition
 import kotoy.topology.json
 import kotoy.topology.itemKey
 import kotoy.topology.partitionPrefix
-import kotoy.topology.localGroup
+import kotoy.topology.raftGroup
 import org.apache.ratis.client.RaftClient
 import org.apache.ratis.client.RaftClientConfigKeys
 import org.apache.ratis.conf.RaftProperties
@@ -57,7 +57,7 @@ class RaftElectionTest {
 
     @Test fun leaderIsReplacedAndCatchesUpFromItsOriginalDirectory() {
         val sockets = List(3) { ServerSocket(0) }
-        val ports = sockets.map { it.localPort }
+        val addresses = sockets.mapIndexed { index, socket -> index + 1 to "127.0.0.1:${socket.localPort}" }.toMap()
         sockets.forEach { it.close() }
         val group = UUID.randomUUID()
         val id = RaftGroupId.valueOf(group)
@@ -68,12 +68,12 @@ class RaftElectionTest {
             org.apache.ratis.server.RaftServerConfigKeys.Log.setSegmentSizeMax(it,
                 org.apache.ratis.util.SizeInBytes.valueOf("64KB"))
         }
-        fun start(member: Int) { nodes[member] = startMember(dirs[member - 1], group, member, ports, partition.parameters("n$member"), RaftProperties(config)) }
+        fun start(member: Int) { nodes[member] = startMember(dirs[member - 1], group, member, addresses, PartitionOptions(), partition.parameters("n$member"), RaftProperties(config)) }
         fun leader() = nodes.entries.singleOrNull { it.value.getDivision(id).info.isLeaderReady }
         fun request(member: Int, command: Any, local: Boolean = false): String {
             val props = RaftProperties()
             RaftClientConfigKeys.Rpc.setRequestTimeout(props, TimeDuration.valueOf(3, TimeUnit.SECONDS))
-            RaftClient.newBuilder().setRaftGroup(localGroup(group, member, ports)).setProperties(props)
+            RaftClient.newBuilder().setRaftGroup(raftGroup(group, addresses)).setProperties(props)
                 .setLeaderId(RaftPeerId.valueOf("n$member")).setRetryPolicy(RetryPolicies.noRetry())
                 .build().use { client ->
                     val message = Message.valueOf(command.toString())
@@ -112,7 +112,7 @@ class RaftElectionTest {
             val term = elected.value.getDivision(id).info.currentTerm
             val index = elected.value.getDivision(id).raftLog.lastCommittedIndex
             assertThrows(IllegalArgumentException::class.java) {
-                startMember(dirs[first.key - 1], UUID.randomUUID(), first.key, ports)
+                startMember(dirs[first.key - 1], UUID.randomUUID(), first.key, addresses)
             }
             start(first.key)
             await("old leader to replicate the new term's committed entry") {
@@ -158,7 +158,7 @@ class RaftElectionTest {
             val large = "a".repeat(40_000)
             repeat(6) { request(active, upsert("bulk", large)) }
             val maj = nodes.getValue(active).getDivision(id)
-            val snapshotIndex = RaftClient.newBuilder().setRaftGroup(localGroup(group, active, ports))
+            val snapshotIndex = RaftClient.newBuilder().setRaftGroup(raftGroup(group, addresses))
                 .setProperties(RaftProperties()).build().use { client ->
                     val reply = client.getSnapshotManagementApi(RaftPeerId.valueOf("n$active")).create(15_000)
                     assertTrue(reply.isSuccess)

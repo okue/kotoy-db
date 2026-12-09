@@ -179,7 +179,7 @@ class AccountTest(unittest.TestCase):
     def test_7_console_shows_every_member_and_runs_operations(self):
         url = self.account.console()
         account = get(url + "api/account")
-        self.assertEqual((account["writeRegions"], account["partitions"], account["members"]), (["tokyo", "tokyo"], 2, 3))
+        self.assertEqual((account["writeRegions"], account["partitions"], account["members"]), (["tokyo", "tokyo"], 2, {"tokyo": [1, 2, 3], "osaka": [1, 2, 3]}))
         written = post(url + "api/execute", {"region": "osaka", "op": "upsert", "container": "orders",
                                              "doc": {"id": "console", "customerId": "console", "n": 1}})
         self.assertEqual(written["result"]["status"], "ok")

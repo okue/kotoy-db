@@ -1,19 +1,24 @@
 # Python から読み書きする
 
-`kotoydb.Client` は、1つのリージョンの1セッションです。`kotoy driver` を子プロセスとして起動し、標準入出力の JSON Lines でやり取りします。メソッドの一覧は [Python API](../reference/python.md) にあります。
+`kotoydb.Client` は、1つのリージョンでの1つのセッションを表します。`kotoy driver` を子プロセスとして起動し、標準入出力の JSON Lines でやり取りします。メソッドの一覧は [Python API](../reference/python.md) にあります。
 
 ## クライアントを開く
 
 ```python
 from kotoydb import Client, LocalAccount
 
-with Client("./multi/topology.json", "osaka") as client:   # kotoy start で起動したアカウントに
+with Client("./multi/topology.json", "osaka") as client:   # このマシンの kotoy start で起動したアカウントに
+    ...
+
+with Client("http://ctl:8080/", "osaka", token="...") as client:   # kotoy control のアカウントに、ほかのホストから
     ...
 
 with LocalAccount("./multi", regions=("tokyo", "osaka")) as account:
     with account.client("osaka") as client:          # コードから起動したアカウントに
         ...
 ```
+
+- **接続先:** 1つ目の引数は、`topology.json` のパスか、コントロールプレーンの URL です。URL なら、ドライバーが HTTP API から構成を読みます。`token` を省くと環境変数 `KOTOY_TOKEN` を使います。[複数のホストで動かす](multi-host.md#3-アプリから接続する)
 
 - **リージョン:** どのリージョンのクライアントでも書き込めます。書き込みはアイテムが入る物理パーティションの書き込みリージョンへ送られ、読み取りは整合性レベルに応じて自リージョンか書き込みリージョンで行います。
 - **スレッド:** 1つのクライアントは要求を1件ずつ処理します。並列に送るには、スレッドごとにクライアントを開きます。
@@ -40,8 +45,8 @@ orders.delete_item("o1", "c1")
 | `replace_item` | `not_found` | 置き換える |
 | `delete_item` | `not_found` | 消す |
 
-- **アイテムの条件:** JSON オブジェクトで、文字列の `id` と、文字列のパーティションキーを持ちます。コンテナー名・パーティションキー・`id` をつないだキーは、UTF-16 で 64 KiB までです。
-- **システムプロパティ:** 書き込みで付く `_lsn` と `_ts` は、送ったアイテムに含まれていても無視して付け直します。
+- **アイテムの条件:** JSON オブジェクトで、文字列の `id` と、文字列のパーティションキーを持ちます。コンテナー名・パーティションキー・`id` をつないだキーは、UTF-8 で 64 KiB までです。
+- **システムプロパティー:** 書き込みで付く `_lsn` と `_ts` は、送ったアイテムに含まれていても無視して付け直します。
 - **id とパーティションキーは変えられない:** 別の値で置き換えると、別のアイテムとして扱われます。
 
 SQL での検索は [SQL クエリ](sql.md)にあります。
@@ -75,10 +80,10 @@ print(b.lsn, b.items)                                # 1つの LSN。items は�
 ```
 
 - **確定:** `with` を抜けるときに1つの要求で送ります。1つでも条件を満たさなければ何も書かず、`WriteRejectedError` の `results` に操作ごとの判定が入ります。
-- **制限:** 全操作が同じパーティションキーを持ちます。文書の合計は 256 KiB までです。
+- **制限:** 全操作が同じパーティションキーを持ちます。アイテムの JSON は、UTF-8 で合計 256 KiB までです。
 - **判定は書き込み前の状態で行う:** 同じバッチで作ったアイテムを、同じバッチで置き換え・削除することはできません（`not_found` になります）。
 
-仕組みは[取引の分離と確定](../architecture/transactions.md)にあります。
+仕組みは[トランザクションの分離と確定](../architecture/transactions.md)にあります。
 
 ## 整合性レベルを選ぶ
 
@@ -128,6 +133,8 @@ with account.client("tokyo") as tokyo, account.client("virginia") as virginia:
 | `precondition_failed` | `if_match` の `_lsn` の後に、別の書き込みがあった | 読み直してから判断する |
 | `throttled` | Bounded staleness の上限を超えて遅れているリージョンがあり、`throttle_timeout_ms` の間に追いつかなかった | 遅れているリージョン（停止など）を確認する |
 
+書き込みリージョンの移動中に起きる `not_write_region`・`fenced` と、書き込みリージョンがリースを借りられないときの `no_lease` は、ドライバーが構成を読み直しながら最大 30 秒再試行するので、通常は届きません。30 秒たっても書き込めなければ、`WriteRejectedError`（その `status`）か、書き込みリージョンが答えないなら `KotoyError` になります。[書き込みリージョンを移す](operations.md#書き込みリージョンを移す)
+
 ### 結果が分からないとき
 
 次の場合、書き込みは確定しているかもしれません。
@@ -149,6 +156,10 @@ except KotoyError:
 
 `request_id` を省くと、クライアントが毎回新しい ID を付けます。結果を見て判断をやり直すときは、読み直してから新しい ID を使います。
 
+### 成功した書き込みが取り消されるとき
+
+成功を返した書き込みでも、強制・自動フェイルオーバーで取り消されることがあります（Strong を除く）。取り消された書き込みは `LocalAccount.lost_writes()` で読めます。[強制フェイルオーバーで失われ得る書き込み](operations.md#強制フェイルオーバーで失われ得る書き込み)
+
 ## 状態を確認する
 
 `client.status()` は、物理パーティションごとに、各リージョンの1メンバーが答えた状態を返します。
@@ -165,6 +176,10 @@ for partition, regions in enumerate(client.status()):
 | `mode` | `writer`（書き込みリージョン）か `replica`。まだ書き込みがなければ `null` |
 | `acks` | 書き込みリージョンだけ。各リージョンから報告された適用済み LSN |
 | `applied` | そのメンバーが適用した Raft ログの位置 |
+| `epoch` | そのリージョンが知っている epoch。`{"epoch", "writer", "start"}`（書き込みリージョンと、その epoch が始まった LSN）。一度もフェイルオーバーしていなければ `{"epoch": 0}` |
+| `fenced` | 計画フェイルオーバーのために書き込みを止めているか |
+| `feedStart` | change feed に残っている最初の LSN。それより前は削除済み |
+| `lost` | 強制フェイルオーバーで取り消した書き込みの数。中身は `LocalAccount.lost_writes()` で読む |
 | `error` | そのリージョンのメンバーが答えなかった |
 
 書き込みリージョンの `lsn` との差が、そのリージョンの遅れです。メンバーごとのロールや change feed は [Web コンソール](console.md)で見られます。

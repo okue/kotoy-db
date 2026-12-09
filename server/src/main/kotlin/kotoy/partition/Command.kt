@@ -13,16 +13,25 @@ internal sealed interface ReplicatedCommand {
     data object Barrier : ReplicatedCommand
 
     /**
-     * Document writes accepted only by the write region; the partition assigns the next LSN.
+     * Document writes accepted only by the write region of [epoch]; the partition assigns the next LSN.
      * [regions] are the account's other regions. With a bound, the write is refused while one of them
-     * lags too far behind (bounded staleness).
+     * lags too far behind (bounded staleness). [noLease] marks a write the leader took without a lease from the
+     * control plane: every member refuses it the same way.
      */
     data class DocWrite(val id: UUID, val ts: Long, val ops: List<DocOp>, val regions: List<String>,
-        val bound: Bound? = null) : ReplicatedCommand
-    /** Feed entries from the write region, applied in LSN order by another region. */
-    data class DocReplicate(val first: Long, val global: Long, val entries: List<FeedEntry>) : ReplicatedCommand
-    /** Another region reports to the write region that it has applied every LSN up to [lsn]. */
-    data class DocAck(val region: String, val lsn: Long, val regions: List<String>) : ReplicatedCommand
+        val bound: Bound? = null, val epoch: Long = 0, val noLease: Boolean = false) : ReplicatedCommand
+    /** Feed entries from the write region of [epoch], applied in LSN order by another region. */
+    data class DocReplicate(val first: Long, val global: Long, val entries: List<FeedEntry>, val epoch: Long = 0) : ReplicatedCommand
+    /** Another region reports to the write region of [epoch] that it has applied every LSN up to [lsn]. */
+    data class DocAck(val region: String, val lsn: Long, val regions: List<String>, val epoch: Long = 0) : ReplicatedCommand
+    /**
+     * Starts [epoch] in this region: [writer] accepts the partition's writes from LSN [start] on. The new
+     * write region ([role] `writer`) continues from its own LSN; another region (`replica`) first undoes
+     * any LSN above [start] that the new write region never received, and then replays its feed.
+     */
+    data class DocEpoch(val epoch: Long, val writer: String, val start: Long, val role: String) : ReplicatedCommand
+    /** Stops (or, when [fenced] is false, resumes) writes in the write region of [epoch], before a planned failover. */
+    data class DocFence(val epoch: Long, val fenced: Boolean) : ReplicatedCommand
     /**
      * A linearizable read within this region: one item by [key], or the items under [prefix] that pass
      * [filter] (a query's WHERE clause).
@@ -82,15 +91,25 @@ private fun decode(command: JsonNode): ReplicatedCommand = when (command.string(
         val bound = command.get("bound")?.takeUnless { it.isNull }?.let {
             Bound(it.long("versions", 1), it.long("millis", 1))
         }
-        ReplicatedCommand.DocWrite(UUID.fromString(command.string("id")), command.long("ts"), decoded, regions(command), bound)
+        ReplicatedCommand.DocWrite(UUID.fromString(command.string("id")), command.long("ts"), decoded, regions(command), bound,
+            command.path("epoch").asLong(0), command.path("no_lease").asBoolean(false))
     }
     "doc_replicate" -> {
         val entries = command.path("entries")
         require(entries.isArray)
-        ReplicatedCommand.DocReplicate(command.long("first", 1), command.long("global"),
-            entries.map { FeedEntry(it.long("ts"), mutations(it.path("writes"), "writes")) })
+        ReplicatedCommand.DocReplicate(command.long("first", 1), command.long("global"), entries.map {
+            FeedEntry(it.long("ts"), mutations(it.path("writes"), "writes"), it.path("epoch").asLong(0),
+                it.get("id")?.takeUnless { id -> id.isNull }?.let { id -> UUID.fromString(id.textValue()) },
+                it.get("result")?.takeUnless { result -> result.isNull }?.textValue())
+        }, command.path("epoch").asLong(0))
     }
-    "doc_ack" -> ReplicatedCommand.DocAck(command.string("region"), command.long("lsn"), regions(command))
+    "doc_ack" -> ReplicatedCommand.DocAck(command.string("region"), command.long("lsn"), regions(command), command.path("epoch").asLong(0))
+    "doc_epoch" -> {
+        val role = command.string("role")
+        require(role in setOf("writer", "replica")) { "Expected role writer or replica" }
+        ReplicatedCommand.DocEpoch(command.long("epoch", 1), command.string("writer"), command.long("start"), role)
+    }
+    "doc_fence" -> ReplicatedCommand.DocFence(command.long("epoch"), command.path("fenced").asBoolean(true))
     "doc_read" -> {
         val key = command.get("key")?.takeUnless { it.isNull }?.let { Mutation(command.string("key"), null).key }
         val prefix = command.get("prefix")?.takeUnless { it.isNull }?.let { Mutation(command.string("prefix"), null).key }

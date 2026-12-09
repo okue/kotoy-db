@@ -16,14 +16,34 @@ class DocumentPartitionTest {
     @get:Rule val folder = TemporaryFolder()
 
     /** A replica plus the next log position, which Raft would normally supply. */
-    private inner class Replica : AutoCloseable {
+    private inner class Replica(val options: PartitionOptions = PartitionOptions()) : AutoCloseable {
         val store = RocksReplica.open(folder.newFolder().toPath())
-        val partition = DocumentPartition(store)
+        var partition = DocumentPartition(store, options)
         var position = 0L
 
         fun write(vararg ops: DocOp, id: UUID = UUID.randomUUID(), ts: Long = 1_000, bound: Bound? = null,
-            regions: List<String> = listOf("osaka", "virginia")) =
-            partition.write(++position, ReplicatedCommand.DocWrite(id, ts, ops.toList(), regions, bound))["result"]!! as JsonNode
+            regions: List<String> = listOf("osaka", "virginia"), epoch: Long = 0) =
+            partition.write(++position, ReplicatedCommand.DocWrite(id, ts, ops.toList(), regions, bound, epoch))["result"]!! as JsonNode
+
+        fun epoch(epoch: Long, writer: String, start: Long, role: String) =
+            partition.startEpoch(++position, ReplicatedCommand.DocEpoch(epoch, writer, start, role))
+
+        fun fence(epoch: Long, fenced: Boolean) = partition.fence(++position, ReplicatedCommand.DocFence(epoch, fenced))
+
+        /** Replays [source]'s feed after this replica's LSN, as a replicator would, ids and results included. */
+        fun pull(source: Replica, epoch: Long = 0, upTo: Long = Long.MAX_VALUE): Map<String, Any?> {
+            val entries = (source.partition.staleRead(json.createObjectNode().put("op", "doc_feed").put("after", partition.lsn))
+                .getValue("entries") as List<*>).map { it as JsonNode }.filter { it.path("lsn").asLong() <= upTo }
+            return partition.replicate(++position, ReplicatedCommand.DocReplicate(partition.lsn + 1, 0, entries.map { node ->
+                FeedEntry(node.path("ts").asLong(), MutationBatch(node.path("writes").fields().asSequence()
+                    .map { (key, value) -> Mutation(key, value.textValue()) }.toList()), node.path("epoch").asLong(),
+                    UUID.fromString(node.path("id").textValue()), node.path("result").textValue())
+            }, epoch))
+        }
+
+        fun query(prefix: String, text: String, parameters: Map<String, Any> = emptyMap()) =
+            partition.staleRead(json.createObjectNode().put("op", "doc_read").put("prefix", prefix).put("query", text)
+                .also { it.set<JsonNode>("parameters", json.valueToTree(parameters)) })
 
         fun ack(region: String, lsn: Long, regions: List<String> = listOf("osaka", "virginia")) =
             partition.ack(++position, ReplicatedCommand.DocAck(region, lsn, regions))
@@ -154,5 +174,103 @@ class DocumentPartitionTest {
         assertEquals(10_000L, r.partition.lag(listOf("osaka", "virginia"), 11_001).second)
         // Without a bound (another consistency level), writes are never refused.
         assertEquals("ok", r.write(create("free", """{"id":"free"}"""), ts = 11_001).path("status").asText())
+    }
+
+    @Test fun aFailoverUndoesWhatTheNewWriteRegionNeverReceived() = Replica().use { tokyo ->
+        Replica().use { osaka ->
+            val first = UUID.randomUUID()
+            val lostWrite = UUID.randomUUID()
+            tokyo.write(create("a", """{"id":"a","n":1}"""), id = first)
+            osaka.pull(tokyo)
+            tokyo.write(DocOp("upsert", "a", """{"id":"a","n":2}""", null), id = lostWrite)
+            tokyo.write(create("b", """{"id":"b"}"""))
+
+            // tokyo is gone: osaka takes over at the LSN it has.
+            assertEquals(1L, osaka.epoch(1, "osaka", 0, "writer")["start"])
+            assertEquals("not_write_region", tokyo.write(create("c", """{"id":"c"}"""), epoch = 1).path("status").asText())
+            // Back again, tokyo undoes LSNs 2 and 3, newest first, and keeps them as lost.
+            assertEquals(2L, tokyo.epoch(1, "osaka", 1, "replica")["undone"])
+            assertEquals(1L, tokyo.partition.lsn)
+            assertEquals(1L, json.readTree(tokyo.store.get("a")).path("n").asLong())
+            assertNull(tokyo.store.get("b"))
+            assertEquals(2, tokyo.partition.staleRead(json.createObjectNode().put("op", "doc_status"))["lost"])
+            // A retry of the undone write is no longer answered from a receipt.
+            assertNull(tokyo.store.receipt(lostWrite))
+
+            // osaka answers a retry of the replicated write as tokyo first did, and writes on in epoch 1.
+            assertEquals(1L, osaka.write(create("a", """{"id":"a","n":1}"""), id = first, epoch = 1).path("lsn").asLong())
+            assertEquals(2L, osaka.write(create("d", """{"id":"d"}"""), epoch = 1).path("lsn").asLong())
+            assertEquals("stale_epoch", tokyo.pull(osaka, epoch = 0)["status"])
+            assertEquals("ok", tokyo.pull(osaka, epoch = 1)["status"])
+            assertEquals(2L, tokyo.partition.lsn)
+            assertEquals("""{"id":"d","_lsn":2,"_ts":1000}""", tokyo.store.get("d"))
+        }
+    }
+
+    @Test fun aPlannedFailoverFencesWritesUntilTheNextEpoch() = Replica().use { tokyo ->
+        Replica().use { osaka ->
+            tokyo.write(create("a", """{"id":"a"}"""))
+            assertEquals(1L, tokyo.fence(0, true)["lsn"])
+            assertEquals("fenced", tokyo.write(create("b", """{"id":"b"}""")).path("status").asText())
+            // The fenced region still serves its feed, so the new write region catches up before taking over.
+            osaka.pull(tokyo)
+            assertEquals("behind", Replica().use { it.epoch(1, "osaka", 1, "writer")["status"] })
+            assertEquals(1L, osaka.epoch(1, "osaka", 1, "writer")["start"])
+            assertEquals(0L, tokyo.epoch(1, "osaka", 1, "replica")["undone"])
+            assertEquals("stale_epoch", tokyo.epoch(1, "osaka", 1, "replica")["status"])
+            assertEquals(2L, osaka.write(create("b", """{"id":"b"}"""), epoch = 1).path("lsn").asLong())
+        }
+    }
+
+    @Test fun indexesFindItemsWithoutScanningThePartition() = Replica(PartitionOptions(mapOf("orders" to listOf("/status", "/total")))).use { r ->
+        fun key(id: String) = "orders\u0000c1\u0000$id"
+        r.write(create(key("o1"), """{"id":"o1","status":"open","total":10}"""), regions = emptyList())
+        r.write(create(key("o2"), """{"id":"o2","status":"paid","total":55.5}"""), regions = emptyList())
+        r.write(create(key("o3"), """{"id":"o3","status":"open","total":80}"""), regions = emptyList())
+        r.write(create(key("o4"), """{"id":"o4","total":"n/a"}"""), regions = emptyList())
+        val prefix = "orders\u0000"
+        fun ids(reply: Map<String, Any?>) = (reply["items"] as Map<*, *>).keys.map { (it as String).substringAfterLast('\u0000') }
+
+        val open = r.query(prefix, "SELECT * FROM c WHERE c.status = 'open'")
+        assertEquals(listOf("o1", "o3"), ids(open))
+        assertEquals("/status", open["index"])
+        assertEquals(2, open["scanned"])
+        val range = r.query(prefix, "SELECT * FROM c WHERE c.total > @min AND c.total <= 80", mapOf("@min" to 10))
+        assertEquals(listOf("o2", "o3"), ids(range))
+        // Bounds are scanned inclusively and WHERE decides, so o1 (total 10) is read but not returned.
+        assertEquals(3, range["scanned"])
+        assertEquals(listOf("o1", "o2"), ids(r.query(prefix, "SELECT * FROM c WHERE c.total BETWEEN 0 AND 60")))
+        assertEquals(listOf("o2"), ids(r.query(prefix, "SELECT * FROM c WHERE c.status IN ('paid', 'void')")))
+        // A string bound reaches strings only, as the comparison itself does.
+        assertEquals(listOf("o4"), ids(r.query(prefix, "SELECT * FROM c WHERE c.total >= 'a'")))
+        assertEquals(null, r.query(prefix, "SELECT * FROM c WHERE c.id = 'o1'")["index"])
+
+        // Updates and deletes move and drop entries.
+        r.write(DocOp("upsert", key("o1"), """{"id":"o1","status":"paid","total":10}""", null), regions = emptyList())
+        r.write(DocOp("delete", key("o3"), null, null), regions = emptyList())
+        assertEquals(emptyList<String>(), ids(r.query(prefix, "SELECT * FROM c WHERE c.status = 'open'")))
+        assertEquals(0, r.query(prefix, "SELECT * FROM c WHERE c.status = 'open'")["scanned"])
+
+        // New indexed paths rebuild the entries from the items.
+        r.partition = DocumentPartition(r.store, PartitionOptions(mapOf("orders" to listOf("/id"))))
+        r.partition.ensureIndexes()
+        val byId = r.query(prefix, "SELECT * FROM c WHERE c.id = 'o2'")
+        assertEquals(listOf("o2"), ids(byId))
+        assertEquals("/id", byId["index"])
+        assertEquals(null, r.query(prefix, "SELECT * FROM c WHERE c.status = 'paid'")["index"])
+    }
+
+    @Test fun theFeedKeepsOnlyWhatSomeRegionStillNeeds() = Replica(PartitionOptions(feedRetention = 2)).use { r ->
+        repeat(5) { r.write(DocOp("upsert", "k$it", """{"id":"k$it"}""", null), regions = emptyList()) }
+        // Every region (there is one) has all five; the last two stay.
+        assertEquals(listOf(4L, 5L), (r.partition.staleRead(json.createObjectNode().put("op", "doc_feed").put("after", 0))
+            .getValue("entries") as List<*>).map { (it as JsonNode).path("lsn").asLong() })
+        Replica(PartitionOptions(feedRetention = 0)).use { w ->
+            repeat(3) { w.write(DocOp("upsert", "k$it", """{"id":"k$it"}""", null), regions = listOf("osaka")) }
+            // osaka has not acknowledged anything, so nothing goes.
+            assertEquals(3, w.feed().size)
+            w.ack("osaka", 2, regions = listOf("osaka"))
+            assertEquals(1, w.feed().size)
+        }
     }
 }

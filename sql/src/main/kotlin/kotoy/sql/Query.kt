@@ -123,12 +123,77 @@ class Query internal constructor(
         return walk(where)
     }
 
+    /**
+     * The index ranges that hold every item passing WHERE, from its top-level AND conditions on [path]
+     * (property names from the item root): `=` and `IN` against constants, or `<`, `<=`, `>`, `>=` and
+     * `BETWEEN`. An empty list means no item can pass; null means WHERE does not narrow [path].
+     * Every range is a superset: the caller still checks WHERE on each item it finds.
+     */
+    fun indexRanges(path: List<String>, parameters: Map<String, JsonNode>): List<IndexRange>? {
+        fun constant(expr: Expr): JsonNode? = when (expr) {
+            is Literal -> expr.value
+            is Param -> parameters[expr.name]
+            else -> null
+        }?.takeIf { it.isValueNode }
+        val conditions = ArrayList<Expr>()
+        fun flatten(expr: Expr?) {
+            if (expr is Binary && expr.op == "AND") { flatten(expr.left); flatten(expr.right) } else if (expr != null) conditions += expr
+        }
+        flatten(where)
+        val lows = ArrayList<JsonNode>()
+        val highs = ArrayList<JsonNode>()
+        for (condition in conditions) {
+            when {
+                condition is Binary && condition.op in setOf("=", "<", "<=", ">", ">=") -> {
+                    val (value, op) = when {
+                        staticPath(condition.left) == path -> constant(condition.right) to condition.op
+                        staticPath(condition.right) == path -> constant(condition.left) to flipped(condition.op)
+                        else -> null to null
+                    }
+                    if (value == null) continue
+                    when (op) {
+                        "=" -> return listOf(IndexRange(value, value))
+                        ">", ">=" -> lows.add(value)
+                        "<", "<=" -> highs.add(value)
+                    }
+                }
+                condition is InList && !condition.negated && staticPath(condition.value) == path -> {
+                    val values = condition.options.map(::constant)
+                    if (values.all { it != null }) return values.filterNotNull().map { IndexRange(it, it) }
+                }
+                condition is Between && !condition.negated && staticPath(condition.value) == path -> {
+                    constant(condition.low)?.let(lows::add)
+                    constant(condition.high)?.let(highs::add)
+                }
+            }
+        }
+        if (lows.isEmpty() && highs.isEmpty()) return null
+        // An ordering compares two values of one type only, so every bound must share the type.
+        val bounds = lows + highs
+        if (bounds.any { compare(it, bounds.first()) == null }) return emptyList()
+        val low = lows.maxWithOrNull { a, b -> compare(a, b)!! }
+        val high = highs.minWithOrNull { a, b -> compare(a, b)!! }
+        if (low != null && high != null && compare(low, high)!! > 0) return emptyList()
+        return listOf(IndexRange(low, high))
+    }
+
     override fun toString() = text
 
     companion object {
         /** Parses a query. Throws [QueryException] with the position of the first problem. */
         fun parse(text: String): Query = Parser(text).query()
     }
+}
+
+/** Values in an index scan from [low] to [high], both included; a null end is open within the other end's type. */
+class IndexRange(val low: JsonNode?, val high: JsonNode?)
+
+private fun flipped(op: String) = when (op) {
+    "<" -> ">"
+    "<=" -> ">="
+    ">" -> "<"
+    ">=" -> "<="
+    else -> op
 }
 
 private fun staticPath(expr: Expr): List<String>? = when (expr) {

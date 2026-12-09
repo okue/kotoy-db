@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="420" viewBox="0 0 900 420" role="img" aria-labelledby="title description">
   <title id="title">3メンバーの Raft グループで1件の書き込みを確定する流れ</title>
-  <desc id="description">ドライバーがリーダーに doc_write を送る。リーダーはログエントリをフォロワーに複製し、フォロワーの1台が受領すると過半数の2台に届いて確定する。リーダーはアイテム、LSN、change feed、受付記録、適用位置を同期バッチで RocksDB に保存し、ドライバーに LSN と結果を返す。</desc>
+  <desc id="description">ドライバーがリーダーに doc_write を送る。リーダーはログエントリーをフォロワーに複製し、フォロワーの1台が受領すると過半数の2台に届いて確定する。リーダーはアイテム、LSN、change feed、受付記録、適用位置を同期バッチで RocksDB に保存し、ドライバーに LSN と結果を返す。</desc>
   <defs>
     <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#466071"/></marker>
     <style>
@@ -30,7 +30,7 @@
   <text x="230" y="102">doc_write（request_id、操作）</text>
   <line x1="112" y1="114" x2="346" y2="114" class="msg"/>
 
-  <text x="465" y="152">ログエントリを複製</text>
+  <text x="465" y="152">ログエントリーを複製</text>
   <line x1="352" y1="164" x2="576" y2="164" class="msg"/>
 
   <text x="465" y="202">ログを同期書き込みして受領</text>

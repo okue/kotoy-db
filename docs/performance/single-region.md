@@ -1,6 +1,6 @@
 # 1リージョンの測定結果
 
-1つのクライアントから要求を1件ずつ送り、呼び出し元で往復時間を測りました。standalone（1メンバー）と single region（3メンバー）を、同じスクリプトで比べます。
+1つのクライアントから要求を1件ずつ送り、呼び出し元で往復時間を測った。standalone（1メンバー）と single region（3メンバー）を、同じスクリプトで比べる。
 
 ## 測り方
 
@@ -19,9 +19,9 @@ PYTHONPATH=python python3 benchmarks/single_region.py --operations 200 --items 2
 | upsert | 新しいアイテムを1件書く |
 | read_item | 存在するアイテムを id とパーティションキーで1件読む |
 | query（1つの論理パーティション） | `SELECT VALUE COUNT(1) FROM c WHERE c.customerId = @pk`。対象は約40件 |
-| query（全2,000件） | `SELECT VALUE COUNT(1) FROM c WHERE c.status = 'paid' AND c.total > 500`。全件を走査する |
+| query（全2,000件） | `SELECT VALUE COUNT(1) FROM c WHERE c.status = 'paid' AND c.total > 500`。インデックスを宣言していないので、全件を走査する |
 
-## 結果
+## 測定結果
 
 p50 / p95（ms）。
 
@@ -38,4 +38,4 @@ p50 / p95（ms）。
 
 - **書き込み:** 成功応答までに、Raft ログと RocksDB の同期書き込みが終わっている（[書き込みの成功から SSTable ができるまで](../architecture/storage.md#書き込みの成功から-sstable-ができるまで)）。3メンバーでは、これに加えてフォロワーへの複製とフォロワーのログの同期書き込みを待つので、約2倍になる。
 - **読み取り:** Session の読み取りはログに載らず、メンバーの適用済み状態を返す。書き込みのような同期書き込みはない。
-- **クエリ:** インデックスがないので、全件のクエリは対象のアイテム数に比例して遅くなる（[クエリの実行](../architecture/query.md)）。
+- **クエリ:** インデックスのないパスの条件は全件を走査するので、対象のアイテム数に比例して遅くなる。`/status` などにインデックスを宣言すると、読むアイテムを条件に合うものだけに絞れる（この測定では使っていない）。[セカンダリインデックス](../architecture/query.md#セカンダリインデックス)

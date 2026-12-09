@@ -41,7 +41,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .context { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; flex-wrap: wrap; }
 .field { display: flex; align-items: center; gap: 6px; }
 .field > span { color: var(--muted); font-size: 12px; }
-select, input[type=text], input[type=search], textarea { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 6px; padding: 5px 8px; }
+select, input[type=text], input[type=search], input[type=password], textarea { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 6px; padding: 5px 8px; }
 select:focus, input:focus, textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 select:disabled { opacity: .5; }
 .override { font-size: 11px; color: var(--warn); background: var(--warn-soft); border-radius: 4px; padding: 1px 6px; }
@@ -322,18 +322,43 @@ const ROLE_NAMES = { leader: "リーダー", follower: "フォロワー", candid
 const state = {
   account: null, status: null, statusAt: 0, statusError: null, groups: null,
   processes: null, lastSeen: {}, lastKnown: {}, lagSince: {}, flash: {},
-  events: [], requests: [], sessions: {}, counts: {}, page: "overview",
+  events: [], requests: [], sessions: {}, counts: {}, page: "overview", controlSeen: 0,
   ctx: { region: null, consistency: null, member: "" },
 };
 const saved = JSON.parse(localStorage.getItem("kotoy.console") || "{}");
 
+/** The API token, when the console asks for one: it listens beyond loopback, or KOTOY_TOKEN is set. Kept for this tab only. */
+let token = sessionStorage.getItem("kotoy.token") || "";
+let tokenDeclined = false;
+
 async function api(path, body) {
-  const response = await fetch(path, body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
-  const data = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
-  if (!response.ok) throw Object.assign(new Error(data.error || `HTTP ${response.status}`), { status: response.status });
-  return data;
+  for (;;) {
+    const headers = body === undefined ? {} : { "Content-Type": "application/json" };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const response = await fetch(path, body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) });
+    const data = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
+    if (response.status === 401 && !tokenDeclined && await askToken(token !== "")) continue;
+    if (!response.ok) throw Object.assign(new Error(data.error || `HTTP ${response.status}`), { status: response.status });
+    return data;
+  }
+}
+
+let asking = null;
+/** Asks for the token once, however many requests were refused at the same time. */
+function askToken(wrong) {
+  asking ??= (async () => {
+    const input = h("input", { type: "password", autocomplete: "off", style: "width:100%; margin-top:8px", "aria-label": "トークン" });
+    input.addEventListener("keydown", e => { if (e.key === "Enter") input.closest(".dialog")?.querySelector(".foot .btn")?.click(); });
+    setTimeout(() => input.focus(), 0);
+    const ok = await dialog({ title: "API のトークン", confirm: "接続する", cancel: null, body: [
+      h("div", {}, wrong ? "トークンが違います。もう一度入力してください。"
+        : "このコンソールの API は、トークンを求めます。アカウントのディレクトリーにある token ファイルか、KOTOY_TOKEN の値を入力してください。"), input] });
+    token = ok ? input.value.trim() : "";
+    tokenDeclined = !ok || token === "";
+    sessionStorage.setItem("kotoy.token", token);
+    return !tokenDeclined;
+  })().finally(() => { asking = null; });
+  return asking;
 }
 
 const WRITES = new Set(["create", "upsert", "replace", "delete", "batch"]);
@@ -369,7 +394,10 @@ async function execute(op, args, { log = true, region = state.ctx.region } = {})
 }
 
 // ---------- the model behind every page: one Raft group per partition and region ----------
-const majority = () => Math.floor(state.account.members / 2) + 1;
+/** The member ids of region r; regions may differ, and members come and go. */
+const membersOf = r => state.account.members[r] ?? [];
+const majority = r => Math.floor(membersOf(r).length / 2) + 1;
+const memberCounts = () => [...new Set(state.account.regions.map(r => membersOf(r).length))];
 /** The region that commits the writes of physical partition p. Partitions may have different ones. */
 const writerOf = p => state.account.writeRegions[p];
 /** The partitions whose writes region r commits. */
@@ -394,7 +422,9 @@ function derive(rows) {
         const key = `${row.partition}/${region}/${reply.member}`;
         const ok = !reply.error;
         let data = { lsn: reply.lsn, global: reply.global, applied: reply.applied, acks: reply.acks || {}, mode: reply.mode,
-          role: reply.raft?.role, term: reply.raft?.term, leaderId: reply.raft?.leader, commit: reply.raft?.commit, last: reply.raft?.last };
+          epoch: reply.epoch?.epoch, fenced: reply.fenced, lost: reply.lost, feedStart: reply.feedStart,
+          role: reply.raft?.role, term: reply.raft?.term, leaderId: reply.raft?.leader, commit: reply.raft?.commit, last: reply.raft?.last,
+          snapshot: reply.raft?.snapshot, logStart: reply.raft?.logStart, peers: reply.raft?.peers };
         if (ok) { state.lastSeen[`${region}/${reply.member}`] = now; state.lastKnown[key] = data; }
         else data = { ...(state.lastKnown[key] || {}), role: null };
         return { region, member: reply.member, ok, stale: !ok, ...data, process: processOf(region, reply.member) };
@@ -407,6 +437,8 @@ function derive(rows) {
         term: up.length ? Math.max(...up.map(m => m.term ?? 0)) : null,
         candidates: up.filter(m => m.role === "candidate").length,
         leaderLsn: leader ? leader.lsn : null, leaderCommit: leader ? leader.commit : null,
+        epoch: up.length ? Math.max(...up.map(m => m.epoch ?? 0)) : null, fenced: up.some(m => m.fenced),
+        lost: up.length ? Math.max(...up.map(m => m.lost ?? 0)) : 0,
       };
     }
     const writeRegion = writerOf(row.partition), writer = regions[writeRegion];
@@ -420,22 +452,27 @@ function derive(rows) {
       group.ack = region === writeRegion ? null : writerLeader?.acks?.[region] ?? null;
       if (group.lag > 0) state.lagSince[key] ??= now; else delete state.lagSince[key];
       group.lagging = group.lag > 0 && now - state.lagSince[key] >= 3000;
-      group.health = group.leader == null || group.reachable < majority() ? "bad"
-        : group.reachable < account.members || group.candidates > 0 || group.lagging ? "warn" : "ok";
+      group.health = group.leader == null || group.reachable < majority(region) ? "bad"
+        : group.reachable < membersOf(region).length || group.candidates > 0 || group.lagging || group.fenced ? "warn" : "ok";
     }
-    return { partition: row.partition, writeRegion, regions, writerLsn: writer.lsn, global };
+    return { partition: row.partition, writeRegion, regions, writerLsn: writer.lsn, global, epoch: account.epochs?.[row.partition] ?? 0 };
   });
 }
 
 /** Members whose process answers for no partition at all: down, paused or cut off. */
 function memberStates() {
   const account = state.account, out = [];
-  for (const region of account.regions) for (let m = 1; m <= account.members; m++) {
+  for (const region of account.regions) for (const m of membersOf(region)) {
     const replies = state.groups ? state.groups.map(g => g.regions[region].members.find(x => x.member === m)) : [];
     const answering = replies.filter(r => r && r.ok).length;
     const leads = state.groups ? state.groups.filter(g => g.regions[region].leader === m).map(g => g.partition) : [];
-    out.push({ region, member: m, answering, total: replies.length, leads, process: processOf(region, m),
-      lastSeen: state.lastSeen[`${region}/${m}`] });
+    // Recorded in topology.json, but not yet in the configuration of some group's leader: it has yet to join.
+    const pending = (state.groups || []).some(g => {
+      const leader = g.regions[region].members.find(x => x.ok && x.role === "leader");
+      return leader?.peers && !leader.peers.includes(`n${m}`);
+    });
+    out.push({ region, member: m, answering, total: replies.length, leads, pending, process: processOf(region, m),
+      host: state.account.hosts?.[region]?.[m], lastSeen: state.lastSeen[`${region}/${m}`] });
   }
   return out;
 }
@@ -443,14 +480,15 @@ function memberStates() {
 function problems() {
   if (!state.groups) return [];
   const list = [], account = state.account;
-  const noLeader = [], lagging = [], electing = [];
+  const noLeader = [], lagging = [], electing = [], fenced = [];
   for (const g of state.groups) for (const region of account.regions) {
     const group = g.regions[region];
     const name = `p${g.partition} · ${region}`;
     if (group.leader == null) noLeader.push({ target: g.partition, text: name, writer: region === g.writeRegion,
-      detail: (group.reachable < majority() ? `応答するメンバーが ${group.reachable}/${account.members} 台で、過半数（${majority()} 台）に届きません` : "選挙中です")
+      detail: (group.reachable < majority(region) ? `応答するメンバーが ${group.reachable}/${membersOf(region).length} 台で、過半数（${majority(region)} 台）に届きません` : "選挙中です")
         + (region === g.writeRegion ? "。このパーティションへの書き込みは止まっています" : "。このリージョンへの複製は止まっています") });
     else if (group.candidates > 0) electing.push({ target: g.partition, text: name, detail: `${group.candidates} 台が候補（選挙を開始）になっています` });
+    if (group.fenced && region === g.writeRegion) fenced.push({ target: g.partition, text: name, detail: "計画フェイルオーバーのため、書き込みを一時的に止めています" });
     if (group.lagging) lagging.push({ target: g.partition, text: name,
       detail: `書き込みリージョン ${g.writeRegion} より ${group.lag} 件遅れています${group.ack != null ? `（${g.writeRegion} への ack は LSN ${group.ack}）` : ""}` });
   }
@@ -458,17 +496,20 @@ function problems() {
     detail: (m.process === "stopped" ? "プロセスは停止しています" : m.process === "paused" ? "プロセスは一時停止（SIGSTOP）中です" : "応答がありません")
       + (m.lastSeen ? `。最後の応答は ${ago(Date.now() - m.lastSeen)}` : "") }));
   if (noLeader.length) list.push({ level: "bad", title: "リーダーのないグループ", help: "書き込みリージョンなら書き込みが、読み取りリージョンなら change feed の取り込みが止まります。どちらも Strong・Bounded の読み取りはできません。", items: noLeader });
-  if (silent.length) list.push({ level: account.members === 1 ? "bad" : "warn", title: "応答のないメンバー", help: "停止・一時停止・通信断のどれかです。過半数が残っていれば、グループは動き続けます。", items: silent });
+  if (silent.length) list.push({ level: account.regions.some(r => membersOf(r).length === 1) ? "bad" : "warn", title: "応答のないメンバー", help: "停止・一時停止・通信断のどれかです。過半数が残っていれば、グループは動き続けます。", items: silent });
   if (electing.length) list.push({ level: "warn", title: "選挙中のメンバー", help: "リーダーの応答が途絶えると、フォロワーが候補になって選挙を始めます。", items: electing });
   if (lagging.length) list.push({ level: "warn", title: "遅れているリージョン", help: "3 秒以上、書き込みリージョンの LSN に追いついていないグループです。", items: lagging });
+  if (fenced.length) list.push({ level: "warn", title: "書き込みを止めているパーティション", help: "計画フェイルオーバーの途中です。移動先が追いつくと、移動先で書き込みが再開します。", items: fenced });
   return list;
 }
 
 // ---------- events: what changed between two polls ----------
-function addEvent(level, text, detail) {
-  state.events.unshift({ at: Date.now(), level, text, detail });
+/** Records an event; at is when it happened (the control plane's own time for its events), quiet skips the toast. */
+function addEvent(level, text, detail, { at = Date.now(), quiet = false } = {}) {
+  state.events.unshift({ at, level, text, detail });
+  if (state.events[1]?.at > at) state.events.sort((x, y) => y.at - x.at);
   state.events.length = Math.min(state.events.length, 300);
-  if (level === "bad" || level === "warn") toast(level, text, detail);
+  if (!quiet && (level === "bad" || level === "warn")) toast(level, text, detail);
 }
 
 function detectEvents(before, after) {
@@ -499,12 +540,51 @@ function detectMembers() {
   previousSilent = silent;
 }
 
+const CONTROL_EVENTS = {
+  failover: e => e.pending
+    ? ["warn", `p${e.partition}: 書き込みリージョンを ${e.from} から ${e.to} へ移すと決めました`,
+      `epoch ${e.epoch} · ${e.to} が応答したら epoch を始めます`]
+    : [e.force ? "warn" : "info", `p${e.partition}: 書き込みリージョンを ${e.from} から ${e.to} へ移しました`,
+      `${e.reason === "automatic" ? "自動フェイルオーバー" : e.force ? "強制フェイルオーバー" : "計画フェイルオーバー"} · epoch ${e.epoch} · LSN ${e.start} から${Object.entries(e.undone || {}).filter(([, n]) => n).map(([r, n]) => ` · ${r} で ${n} 件取り消し`).join("")}`],
+  failover_failed: e => ["bad", `p${e.partition}: ${e.to} への自動フェイルオーバーに失敗しました`, e.error],
+  resumed: e => ["info", `p${e.partition}: ${e.to} が epoch ${e.epoch} を始めました`, "決めたまま止まっていたフェイルオーバーの続き"],
+  unfenced: e => ["info", `p${e.partition}: ${e.region} の書き込みを再開しました`, "決める前に止まった計画フェイルオーバーの後始末"],
+  rejoined: e => [e.undone ? "warn" : "ok", `p${e.partition}: ${e.region} が複製先として戻りました`, e.undone ? `届いていなかった書き込み ${e.undone} 件を取り消しました` : "取り消した書き込みはありません"],
+  member_pending: e => ["info", `${e.region} に n${e.member} を記録しました`, `${e.host} で kotoy node を起動すると、全グループに加わります`],
+  member_added: e => ["ok", `${e.region} に n${e.member} を追加しました`, "スナップショットとログで追いつきます"],
+  member_removed: e => ["info", `${e.region} から n${e.member} を外しました`,
+    state.account.launcher ? "データディレクトリーも削除しました" : "そのホストの kotoy node は終了します。データディレクトリーは残ります"],
+};
+
+/** Picks up what the control plane did and what changed in topology.json: write regions, epochs, members. */
+async function pollControl() {
+  const account = await api("/api/account").catch(() => null);
+  if (account) {
+    const before = state.account;
+    const changed = JSON.stringify([before.writeRegions, before.epochs, before.members, before.replicas])
+      !== JSON.stringify([account.writeRegions, account.epochs, account.members, account.replicas]);
+    state.account = account;
+    if (changed) { renderNav(); renderContext(); PAGES[state.page].context?.(); }
+  }
+  if (!state.account.control) return;
+  const events = await api("/api/events").catch(() => null);
+  if (!events) return;
+  // What happened before the console opened goes to the list, without a toast for each.
+  const history = state.controlSeen === 0;
+  for (const e of events.filter(e => e.at > state.controlSeen)) {
+    const [level, text, detail] = CONTROL_EVENTS[e.kind]?.(e) ?? ["info", e.kind, JSON.stringify(e)];
+    addEvent(level, text, detail, { at: e.at, quiet: history });
+  }
+  state.controlSeen = Math.max(1, state.controlSeen, ...events.map(e => e.at));
+}
+
 // ---------- polling ----------
 let pollTimer = null;
 async function poll() {
   clearTimeout(pollTimer);
   try {
-    if (state.account.control) state.processes = await api("/api/processes").catch(() => state.processes);
+    await pollControl();
+    if (state.account.launcher) state.processes = await api("/api/processes").catch(() => state.processes);
     const rows = await api("/api/status");
     const before = state.groups;
     state.status = rows; state.statusAt = Date.now(); state.statusError = null;
@@ -544,7 +624,7 @@ function dialog({ title, body, confirm, danger, cancel = "キャンセル" }) {
     const ok = h("button", { class: `btn ${danger ? "danger solid" : "primary"}`, onclick: () => close(true) }, confirm);
     const backdrop = h("div", { class: "backdrop", onclick: e => { if (e.target === backdrop) close(false); } },
       h("div", { class: "dialog", role: "dialog", "aria-modal": "true" }, h("h2", {}, title), h("div", { class: "body" }, body),
-        h("div", { class: "foot" }, h("button", { class: "btn", onclick: () => close(false) }, cancel), ok)));
+        h("div", { class: "foot" }, cancel ? h("button", { class: "btn", onclick: () => close(false) }, cancel) : null, ok)));
     document.body.append(backdrop);
     document.addEventListener("keydown", onKey);
     ok.focus();
@@ -580,11 +660,17 @@ function renderNav() {
 function accountBox() {
   const a = state.account;
   return h("div", { class: "account-box" },
-    h("div", {}, "構成 ", h("b", {}, a.members === 1 && a.regions.length === 1 ? "standalone" : a.regions.length === 1 ? "single region" : "multi region")),
-    h("div", {}, `${a.partitions} パーティション × ${a.regions.length} リージョン × ${a.members} メンバー`),
+    h("div", {}, "構成 ", h("b", {}, membersOf(a.regions[0]).length === 1 && a.regions.length === 1 ? "standalone" : a.regions.length === 1 ? "single region" : "multi region")),
+    h("div", {}, `${a.partitions} パーティション × ${a.regions.length} リージョン × `,
+      memberCounts().length === 1 ? `${memberCounts()[0]} メンバー` : a.regions.map(r => `${r} ${membersOf(r).length}`).join("・") + " メンバー"),
+    a.automaticFailoverMs != null ? h("div", {}, "自動フェイルオーバー ", h("b", {}, `${a.automaticFailoverMs / 1000} 秒`)) : null,
     h("div", {}, "既定の整合性 ", h("b", {}, LEVEL_NAMES[a.consistency])),
     new Set(a.writeRegions).size === 1 ? h("div", {}, "書き込みリージョン ", h("b", {}, a.writeRegions[0]))
-      : h("div", {}, "書き込みリージョン ", a.writeRegions.map((w, p) => [p ? " · " : "", `p${p} `, h("b", {}, w)])));
+      : h("div", {}, "書き込みリージョン ", a.writeRegions.map((w, p) => [p ? " · " : "", `p${p} `, h("b", {}, w)])),
+    a.epochs?.some(e => e > 0) ? h("div", {}, "epoch ", h("span", { class: "mono" }, a.epochs.map((e, p) => `p${p}:${e}`).join(" "))) : null,
+    a.replicas?.length > 1 ? h("div", { title: "コントロールプレーンのレプリカ。「この画面」は、このコンソールを提供しているレプリカ" },
+      "コントロールプレーン ", a.replicas.map((r, i) => [i ? " · " : "", h(r.leader ? "b" : "span", {},
+        `c${r.id} ${r.site ?? "?"}${r.leader ? "（リーダー）" : ""}${r.self ? "（この画面）" : ""}`)])) : null);
 }
 function updateNav() {
   for (const button of document.querySelectorAll(".nav-item")) {
@@ -609,10 +695,12 @@ function renderContext() {
     a.regions.map(r => h("option", { value: r, selected: r === ctx.region }, regionLabel(r))));
   const level = h("select", { "aria-label": "整合性レベル", onchange: e => { ctx.consistency = e.target.value; saveCtx(); renderContext(); } },
     a.levels.slice().reverse().map(l => h("option", { value: l, selected: l === ctx.consistency }, LEVEL_NAMES[l] + (l === a.consistency ? "（既定）" : ""))));
-  const memberAllowed = ["prefix", "eventual"].includes(ctx.consistency) && a.members > 1;
+  const ids = membersOf(ctx.region);
+  if (ctx.member && !ids.includes(Number(ctx.member))) ctx.member = "";
+  const memberAllowed = ["prefix", "eventual"].includes(ctx.consistency) && ids.length > 1;
   const member = h("select", { "aria-label": "読むメンバー", disabled: !memberAllowed, title: "Consistent prefix と Eventual では、読むメンバーを選べます",
     onchange: e => { ctx.member = e.target.value; saveCtx(); } },
-    h("option", { value: "" }, "自動"), Array.from({ length: a.members }, (_, i) => h("option", { value: i + 1, selected: String(i + 1) === ctx.member }, `n${i + 1}`)));
+    h("option", { value: "" }, "自動"), ids.map(id => h("option", { value: id, selected: String(id) === ctx.member }, `n${id}`)));
   const token = state.sessions[ctx.region] || {};
   const tokenText = Object.keys(token).length ? Object.entries(token).map(([p, lsn]) => `p${p}:${lsn}`).join(" ") : "なし";
   const session = h("button", { class: "chip-button", title: "セッショントークン", onclick: e => sessionPopover(e.currentTarget) },
@@ -707,9 +795,9 @@ function impact(region, member) {
     const before = up.length;
     const after = before - (up.some(m => m.member === member) ? 1 : 0);
     const leader = group.leader === member ? "。このメンバーがリーダーなので、残りのメンバーで選挙が起きます" : "";
-    lines.push(after >= majority()
-      ? `p${g.partition}: 応答できるメンバーが ${before} → ${after} 台。過半数（${majority()} 台）は残ります${leader}`
-      : `p${g.partition}: 応答できるメンバーが ${after} 台になり、過半数（${majority()} 台）を失います。${region === g.writeRegion ? "書き込みと Strong・Bounded の読み取りが止まります" : "このリージョンへの複製が止まります"}`);
+    lines.push(after >= majority(region)
+      ? `p${g.partition}: 応答できるメンバーが ${before} → ${after} 台。過半数（${majority(region)} 台）は残ります${leader}`
+      : `p${g.partition}: 応答できるメンバーが ${after} 台になり、過半数（${majority(region)} 台）を失います。${region === g.writeRegion ? "書き込みと Strong・Bounded の読み取りが止まります" : "このリージョンへの複製が止まります"}`);
   }
   return lines;
 }
@@ -735,28 +823,77 @@ async function act(region, member, action) {
 function memberRow(m) {
   const silent = m.answering === 0;
   const proc = m.process;
-  const cls = proc === "stopped" || (silent && proc !== "paused") ? "down" : proc === "paused" ? "paused" : "";
-  const status = proc === "stopped" ? "停止中" : proc === "paused" ? "一時停止中" : silent ? `応答なし${m.lastSeen ? `（最後の応答 ${ago(Date.now() - m.lastSeen)}）` : ""}`
+  const cls = m.pending ? "paused" : proc === "stopped" || (silent && proc !== "paused") ? "down" : proc === "paused" ? "paused" : "";
+  const status = m.pending ? "参加待ち（kotoy node が起動すると、全グループに加わります）"
+    : proc === "stopped" ? "停止中" : proc === "paused" ? "一時停止中" : silent ? `応答なし${m.lastSeen ? `（最後の応答 ${ago(Date.now() - m.lastSeen)}）` : ""}`
     : m.answering < m.total ? `${m.answering}/${m.total} パーティションが応答` : "稼働中";
+  const where = !state.account.launcher && m.host ? ` · ${m.host}` : "";
   return h("div", { class: `member ${cls}` },
     h("span", { class: "name" }, `n${m.member}`),
     h("div", {}, h("div", { class: "state" }, h("span", { class: `dot ${cls === "down" ? "bad" : cls === "paused" ? "warn" : "ok"}` }), " ", status),
-      m.leads.length ? h("div", { class: "hint" }, `リーダー: ${m.leads.map(p => `p${p}`).join(", ")}`) : null),
-    h("div", { class: "ops" }, actionsFor(proc).map(action => memberAction(m.region, m.member, action))));
+      m.leads.length || where ? h("div", { class: "hint" }, (m.leads.length ? `リーダー: ${m.leads.map(p => `p${p}`).join(", ")}` : "") + where) : null),
+    h("div", { class: "ops" }, actionsFor(proc).map(action => memberAction(m.region, m.member, action)),
+      state.account.launcher ? h("button", { class: "btn small", title: "新しいメンバーを足してから、このメンバーを外します", onclick: () => changeMembers(m.region, "replace", m.member) }, "交換") : null,
+      state.account.control && membersOf(m.region).length > 1 ? h("button", { class: "btn small danger", title: state.account.launcher ? "グループから外して、データを削除します" : "グループから外します。そのホストの kotoy node は終了します", onclick: () => changeMembers(m.region, "remove", m.member) }, "外す") : null));
+}
+
+/** Adds a member to a region, removes one, or replaces one. Raft commits the new member set in every group of the region. */
+async function changeMembers(region, action, member) {
+  const ids = membersOf(region), after = action === "add" ? ids.length + 1 : action === "remove" ? ids.length - 1 : ids.length;
+  const titles = { add: `${region} にメンバーを追加しますか`, remove: `${region} n${member} を外しますか`, replace: `${region} n${member} を新しいメンバーと交換しますか` };
+  const launcher = state.account.launcher;
+  const bodies = {
+    add: launcher ? "新しいメンバーのプロセスを起動し、全パーティションの Raft グループに加えます。新しいメンバーは、リーダーからスナップショットとそれ以降のログを受け取って追いつきます。"
+      : "新しいメンバーを topology.json に記録します。そのホストで kotoy node を起動すると、全パーティションの Raft グループに加わり、スナップショットとそれ以降のログを受け取って追いつきます。",
+    remove: launcher ? "全パーティションの Raft グループから外したあと、プロセスを止めてデータディレクトリーを削除します。元に戻せません。"
+      : "全パーティションの Raft グループから外し、topology.json から消します。そのホストの kotoy node は、外されたことを知って終了します。データディレクトリーは残ります。",
+    replace: "新しいメンバーを追加して追いつかせてから、このメンバーを外してデータを削除します。壊れたマシンの入れ替えにあたります。",
+  };
+  const host = action === "add" && !launcher ? h("input", { type: "text", placeholder: "10.0.0.4 または 10.0.0.4:7100", style: "width:100%", "aria-label": "ホスト" }) : null;
+  if (host) setTimeout(() => host.focus(), 0);
+  const confirmed = await dialog({ title: titles[action], confirm: { add: "追加する", remove: "外す", replace: "交換する" }[action], danger: action !== "add",
+    body: [h("div", {}, bodies[action]),
+      host ? h("label", { style: "display:block; margin-top:8px" }, h("div", { class: "hint" }, "新しいメンバーを動かすホスト（ポートを省くと 7100 から順に使います）"), host) : null,
+      h("div", { class: "hint", style: "margin-top:6px" },
+        `メンバー数 ${ids.length} → ${after}（過半数 ${Math.floor(after / 2) + 1} 台）。${after % 2 === 0 ? "偶数台では、止まってよい台数が奇数台のときと変わりません。" : ""}`)] });
+  if (!confirmed) return;
+  if (launcher || action !== "add") toast("info", `${region} のメンバーを変更しています`, "新しいメンバーが追いつくまで、少し時間がかかります");
+  try {
+    const result = await api("/api/members", { region, action, member, ...(host ? { host: host.value.trim() } : {}) });
+    state.account.members[region] = result.members;
+    renderContext();
+    poll();
+    if (result.pending) {
+      const command = `KOTOY_TOKEN=… kotoy node ${location.origin}/ DIRECTORY ${region} ${result.added}`;
+      await dialog({ title: `${result.host} で n${result.added} を起動してください`, confirm: "閉じる", cancel: null, body: [
+        h("div", {}, "次のコマンドで起動すると、全パーティションのグループに加わります。DIRECTORY は空のディレクトリーにします。"),
+        h("pre", { class: "json card", style: "white-space:pre-wrap; margin-top:8px" }, token ? command : command.replace("KOTOY_TOKEN=… ", ""))] });
+    }
+  } catch (error) { toast("bad", `${region} のメンバーを変更できませんでした`, error.message); }
+}
+
+async function takeSnapshot() {
+  try {
+    const rows = await api("/api/snapshot", {});
+    const taken = rows.filter(r => r.snapshot != null).length;
+    toast(taken === rows.length ? "ok" : "warn", `${taken}/${rows.length} メンバーがスナップショットを作りました`, "古い Raft ログのセグメントは、全メンバーが取り込んだあと削除されます");
+    poll();
+  } catch (error) { toast("bad", "スナップショットを作れませんでした", error.message); }
 }
 
 // ---------- overview ----------
 PAGES.overview = {
   mount(root) {
     this.root = root;
-    root.append(pageHead("概要", "アカウント全体の健全性、リージョンとメンバー、最近の出来事。"));
+    root.append(pageHead("概要", "アカウント全体の健全性、リージョンとメンバー、最近の出来事。",
+      state.account.control ? h("button", { class: "btn", title: "全メンバーにスナップショットを作らせ、古い Raft ログを捨てさせます", onclick: takeSnapshot }, "スナップショットを作る") : null));
     this.kpis = h("div", { class: "grid kpis" });
     this.regions = h("div", { class: "grid regions" });
     this.matrix = h("div", { class: "table-wrap" });
     this.events = h("div", {});
     root.append(this.kpis,
       h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "リージョンとメンバー"),
-        h("span", { class: "hint" }, state.account.control ? "停止・一時停止を試すと、リーダーの交代や遅れを観察できます" : "メンバーの停止・起動は、kotoy start で起動したときに画面からできます")),
+        h("span", { class: "hint" }, state.account.launcher ? "停止・一時停止を試すと、リーダーの交代や遅れを観察できます" : state.account.control ? "メンバーは各ホストで動いています。停止・起動はそのホストで行います" : "メンバーの停止・起動は、kotoy start で起動したときに画面からできます")),
         h("div", { class: "card-body" }, this.regions)),
       h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Raft グループ"), h("span", { class: "hint" }, "パーティション × リージョン。クリックすると詳細を開きます")),
         h("div", { class: "card-body" }, this.matrix)),
@@ -792,7 +929,8 @@ PAGES.overview = {
         h("div", { class: "card-head" }, h("h2", {}, region), badge,
           h("span", { class: "right hint" }, others.length ? `遅れ ${lag} 件 · RTT ${others.map(w => `${w} ${rttBetween(region, w)} ms`).join("・")}`
             : `LSN ${groups.some(g => g.lsn != null) ? Math.max(...groups.map(g => g.lsn ?? 0)) : "?"}`)),
-        h("div", { class: "card-body members" }, members.filter(m => m.region === region).map(memberRow)));
+        h("div", { class: "card-body members" }, members.filter(m => m.region === region).map(memberRow),
+          a.control ? h("button", { class: "btn small", style: "justify-self:start; margin-top:6px", onclick: () => changeMembers(region, "add") }, "＋ メンバーを追加") : null));
     }));
     fill(this.matrix, h("table", { class: "matrix" },
       h("thead", {}, h("tr", {}, h("th", {}, "パーティション"), a.regions.map(r => h("th", {}, r)), h("th", {}, "global LSN"))),
@@ -801,7 +939,7 @@ PAGES.overview = {
           const group = g.regions[region];
           return h("td", { class: "cell" }, h("button", { class: `group ${group.health}`, onclick: () => { go("partitions"); setTimeout(() => document.getElementById(`p${g.partition}`)?.scrollIntoView({ behavior: "smooth" }), 50); } },
             h("div", { class: "line1" }, group.leader ? `リーダー n${group.leader}` : "リーダーなし", healthBadge(group.health)),
-            h("div", { class: "line2" }, `${region === g.writeRegion ? "書き込み · " : ""}LSN ${group.lsn ?? "?"} · term ${group.term ?? "?"}${region !== g.writeRegion ? ` · 遅れ ${group.lag}` : ""} · ${group.reachable}/${a.members} 応答`)));
+            h("div", { class: "line2" }, `${region === g.writeRegion ? "書き込み · " : ""}LSN ${group.lsn ?? "?"} · term ${group.term ?? "?"}${region !== g.writeRegion ? ` · 遅れ ${group.lag}` : ""} · ${group.reachable}/${membersOf(region).length} 応答`)));
         }), h("td", { class: "mono" }, g.global ?? "?"))))));
     fill(this.events, eventList(20));
   },
@@ -831,7 +969,10 @@ PAGES.partitions = {
         h("dt", {}, "applied / commit"), h("dd", {}, "Raft ログの適用位置と確定位置。ログには LSN を増やさない命令（ログ経由の読み取り、ack など）も載るので、LSN より大きくなります。"),
         h("dt", {}, "global"), h("dd", {}, "全リージョンが適用済みの LSN。Strong の書き込みは、ここに届くまで待ちます。"),
         h("dt", {}, "ack"), h("dd", {}, "他のリージョンが「ここまで適用した」と書き込みリージョンに報告した LSN。"),
-        h("dt", {}, "term"), h("dd", {}, "Raft の任期。リーダーが交代するたびに増えます。グループが違えば比べられません。")))));
+        h("dt", {}, "term"), h("dd", {}, "Raft の任期。リーダーが交代するたびに増えます。グループが違えば比べられません。"),
+        h("dt", {}, "epoch"), h("dd", {}, "パーティションの書き込みリージョンが変わるたびに増える番号。古い epoch の書き込み・複製・ack は拒否されます。"),
+        h("dt", {}, "モード"), h("dd", {}, "書き込み（LSN を採番する）か複製先（change feed を取り込む）か。計画フェイルオーバー中の書き込みリージョンは「停止中」になります。"),
+        h("dt", {}, "スナップショット / ログの先頭"), h("dd", {}, "スナップショットが含むログ位置と、残っているログの先頭。新しいメンバーは、スナップショットとそれ以降のログで追いつきます。")))));
   },
   update() {
     if (!state.groups) return;
@@ -839,7 +980,7 @@ PAGES.partitions = {
     fill(this.body, ...state.groups.map(g => {
       const head = h("tr", {}, h("th", { class: "rowhead" }, ""), a.regions.map(region => {
         const group = g.regions[region];
-        return h("th", { class: "region-head", colspan: a.members },
+        return h("th", { class: "region-head", colspan: Math.max(1, group.members.length) },
           h("div", {}, region, region === g.writeRegion ? h("span", { class: "badge accent", style: "margin-left:6px" }, "書き込み") : null, " ", healthBadge(group.health)),
           h("div", { class: "hint", style: "font-weight:400" }, region === g.writeRegion ? `LSN ${group.lsn ?? "?"}` : `遅れ ${group.lag} 件 · ack ${group.ack ?? "?"}`,
             region !== g.writeRegion && a.consistency === "bounded" ? h("div", { class: "lagbar", title: `上限 ${a.boundedStaleness.versions} 件` }, h("i", { style: `width:${Math.min(100, group.lag / a.boundedStaleness.versions * 100)}%` })) : null));
@@ -856,7 +997,11 @@ PAGES.partitions = {
       }));
       return h("div", { class: "card", id: `p${g.partition}` },
         h("div", { class: "card-head" }, h("h2", {}, `パーティション ${g.partition}`),
-          h("span", { class: "badge" }, `書き込み LSN ${g.writerLsn ?? "?"}`), h("span", { class: "badge" }, `global ${g.global ?? "?"}`)),
+          h("span", { class: "badge" }, `書き込み LSN ${g.writerLsn ?? "?"}`), h("span", { class: "badge" }, `global ${g.global ?? "?"}`),
+          h("span", { class: "badge", title: "書き込みリージョンが変わるたびに増える番号。古い epoch の書き込みや複製は拒否されます" }, `epoch ${g.epoch}`),
+          h("span", { class: "right", style: "display:flex; gap:6px" },
+            a.regions.some(r => g.regions[r].lost > 0) ? h("button", { class: "btn small", onclick: () => showLost(g) }, "取り消した書き込み") : null,
+            a.control && a.regions.length > 1 ? h("button", { class: "btn small", onclick: () => failoverDialog(g) }, "フェイルオーバー") : null)),
         h("div", { class: "table-wrap" }, h("table", { class: "report" }, h("thead", {}, head, sub), h("tbody", {},
           row("プロセス", m => m.process ? [{ running: "稼働", paused: "一時停止", stopped: "停止" }[m.process], m.process === "running" ? "" : "diff"] : [m.ok ? "応答あり" : "—", m.ok ? "" : "diff"]),
           row("Raft の役割", m => m.ok ? [ROLE_NAMES[m.role] || m.role, `role ${m.role}`] : ["応答なし", "role none", m.lastKnown ? "" : null]),
@@ -865,11 +1010,53 @@ PAGES.partitions = {
           row("applied", m => [m.applied ?? "—", m.ok && m.commit != null && m.applied < m.commit ? "diff" : "", "適用済みのログ位置"]),
           row("commit", (m, gr) => [m.commit ?? "—", m.ok && gr.leaderCommit != null && m.commit !== gr.leaderCommit ? "diff" : "", "確定済みのログ位置"]),
           row("global", m => [m.global ?? "—", ""]),
+          row("モード", (m, gr) => [m.mode == null ? "—" : `${m.mode === "writer" ? "書き込み" : "複製先"}${m.fenced ? "（停止中）" : ""}`,
+            m.ok && (m.fenced || (m.mode === "writer") !== (m.region === g.writeRegion)) ? "diff" : "", "このメンバーが知っている epoch での役割"]),
+          row("epoch", m => [m.epoch ?? "—", m.ok && m.epoch != null && m.epoch !== g.epoch ? "diff" : ""]),
+          row("スナップショット", m => [m.snapshot ?? "—", "", "最新のスナップショットが含むログ位置"]),
+          row("ログの先頭", m => [m.logStart ?? "—", "", "これより前のログはスナップショットに置き換えて削除済み"]),
           row("最後の応答", m => [m.ok ? "いま" : state.lastSeen[`${m.region}/${m.member}`] ? ago(Date.now() - state.lastSeen[`${m.region}/${m.member}`]) : "—", m.ok ? "" : "diff"]),
         ))));
     }));
   },
 };
+
+/** Moves a partition's writes to another region, planned or forced. */
+async function failoverDialog(g) {
+  const a = state.account, targets = a.regions.filter(r => r !== g.writeRegion);
+  const select = h("select", {}, targets.map(r => h("option", { value: r }, `${r}（遅れ ${g.regions[r].lag} 件）`)));
+  const force = h("input", { type: "checkbox" });
+  const confirmed = await dialog({
+    title: `p${g.partition} の書き込みリージョンを移しますか`,
+    body: [h("div", {}, `いまの書き込みリージョンは ${g.writeRegion}（epoch ${g.epoch}）です。`),
+      h("label", { class: "field", style: "margin-top:8px" }, h("span", {}, "移動先"), select),
+      h("ul", {}, h("li", {}, "計画: ", g.writeRegion, " の書き込みを止め、移動先が追いついてから移します。書き込みは失われません。止まるのは追いつくまでの間です。"),
+        h("li", {}, "強制: 移動先がいま持つ LSN から書き込みを始めます。", g.writeRegion, " だけが持つ書き込みは、", g.writeRegion, " が戻ったときに取り消されます。")),
+      h("label", { style: "display:flex; gap:6px; align-items:center" }, force, "強制（", g.writeRegion, " が応答しないとき）")],
+    confirm: "移す", danger: false });
+  if (!confirmed) return;
+  try {
+    const result = await api("/api/failover", { partition: g.partition, region: select.value, force: force.checked });
+    toast("ok", `p${g.partition} の書き込みリージョンが ${result.to} になりました`, `epoch ${result.epoch} · LSN ${result.start} から`);
+    poll();
+  } catch (error) { toast("bad", `p${g.partition} の書き込みリージョンを移せませんでした`, error.message); }
+}
+
+/** What a forced failover undid in each region of a partition. */
+async function showLost(g) {
+  const regions = state.account.regions.filter(r => g.regions[r].lost > 0);
+  const sections = await Promise.all(regions.map(async region => {
+    try {
+      const reply = await api(`/api/lost?partition=${g.partition}&region=${encodeURIComponent(region)}`);
+      return h("div", {}, h("div", { style: "font-weight:600; margin-top:6px" }, `${region}（n${reply.member} が保持）`),
+        h("table", {}, h("thead", {}, h("tr", {}, h("th", { class: "num" }, "LSN"), h("th", {}, "epoch"), h("th", {}, "書き込み"))),
+          h("tbody", {}, reply.entries.map(e => h("tr", {}, h("td", { class: "num mono" }, e.lsn), h("td", { class: "mono" }, `${e.epoch} → ${e.undoneInEpoch}`),
+            h("td", { class: "mono" }, (e.writes || []).map(w => `${w.doc == null ? "削除" : "書き込み"} ${w.container}/${w.id}`).join(", ")))))));
+    } catch (error) { return h("div", { class: "error-box" }, `${region}: ${error.message}`); }
+  }));
+  await dialog({ title: `p${g.partition} で取り消した書き込み`, confirm: "閉じる", cancel: null,
+    body: [h("div", { class: "hint" }, "強制フェイルオーバーの時点で、ほかのリージョンへ届いていなかった書き込みです。クライアントには成功を返しているので、必要なら書き直してください。"), ...sections] });
+}
 
 // ---------- problems ----------
 PAGES.problems = {
@@ -879,7 +1066,7 @@ PAGES.problems = {
     if (!state.groups) return;
     if (!list.length) {
       fill(this.body, h("div", { class: "card" }, h("div", { class: "empty" }, h("b", {}, "問題はありません"),
-        state.account.control ? "「概要」でリーダーのメンバーを一時停止すると、選挙と交代を観察できます。" : "メンバーを停止すると、ここに表示されます。")));
+        state.account.launcher ? "「概要」でリーダーのメンバーを一時停止すると、選挙と交代を観察できます。" : "メンバーを停止すると、ここに表示されます。")));
       return;
     }
     fill(this.body, ...list.map(p => h("div", { class: "card" },
@@ -895,7 +1082,7 @@ async function physicalPartition(container, partitionKey) {
   const hash = ((digest[0] << 24) >>> 0) + (digest[1] << 16) + (digest[2] << 8) + digest[3];
   return Math.floor(hash * state.account.partitions / 2 ** 32);
 }
-function keyPath(container) { return state.account.containers[container].slice(1).split("/"); }
+function keyPath(container) { return state.account.containers[container].partitionKey.slice(1).split("/"); }
 function keyOf(container, doc) { let v = doc; for (const part of keyPath(container)) v = v == null ? undefined : v[part]; return v; }
 function keyExpr(container) { return "c." + keyPath(container).join("."); }
 
@@ -923,9 +1110,9 @@ PAGES.data = {
   },
   context() { this.load(); },
   renderList() {
-    fill(this.list, ...Object.entries(state.account.containers).map(([name, path]) =>
+    fill(this.list, ...Object.entries(state.account.containers).map(([name, spec]) =>
       h("button", { class: `container-item ${name === this.container ? "active" : ""}`, onclick: () => { this.container = name; this.filter.value = ""; this.filter.placeholder = `${keyExpr(name)} = "c1"`; this.renderList(); this.apply(); } },
-        h("div", { class: "name" }, name), h("div", { class: "sub" }, `パーティションキー ${path}`),
+        h("div", { class: "name" }, name), h("div", { class: "sub" }, `パーティションキー ${spec.partitionKey}`), spec.indexes?.length ? h("div", { class: "sub" }, `インデックス ${spec.indexes.join("・")}`) : null,
         h("div", { class: "sub" }, state.counts[name] != null ? `${state.counts[name]} 件` : ""))));
   },
   apply() { this.where = this.filter.value.trim(); this.load(); },
@@ -964,7 +1151,7 @@ PAGES.data = {
     }
     const fields = [...new Set(this.items.flatMap(d => Object.keys(d)))].filter(k => !k.startsWith("_") && k !== "id" && k !== "__partition" && k !== keyPath(this.container)[0]);
     fill(this.table, h("div", { class: "table-wrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, h("th", {}, "id"), h("th", {}, a.containers[this.container]), h("th", {}, "物理"), h("th", { class: "num" }, "_lsn"), h("th", {}, "更新"), h("th", {}, "内容"))),
+      h("thead", {}, h("tr", {}, h("th", {}, "id"), h("th", {}, a.containers[this.container].partitionKey), h("th", {}, "物理"), h("th", { class: "num" }, "_lsn"), h("th", {}, "更新"), h("th", {}, "内容"))),
       h("tbody", {}, this.items.map(doc => h("tr", { class: "clickable", onclick: () => this.edit(doc) },
         h("td", { class: "mono" }, doc.id), h("td", { class: "mono" }, compact(keyOf(this.container, doc))), h("td", {}, h("span", { class: "badge" }, `p${doc.__partition}`)),
         h("td", { class: "num mono" }, doc._lsn), h("td", { class: "faint" }, doc._ts ? fmtDate(doc._ts) : ""),
@@ -995,7 +1182,7 @@ function itemEditor(container, doc, onChange) {
   const isNew = !doc;
   let current = doc ? stripLocal(doc) : null;
   let readInfo = null;
-  const path = state.account.containers[container];
+  const path = state.account.containers[container].partitionKey;
   const template = () => { const d = { id: "" }; let target = d; const parts = keyPath(container); parts.forEach((p, i) => { if (i === parts.length - 1) target[p] = ""; else target = target[p] = {}; }); return d; };
   let original = pretty(current ?? template());
   const text = h("textarea", { spellcheck: "false", "aria-label": "アイテムの JSON", oninput: () => validate() }, original);
@@ -1186,14 +1373,25 @@ PAGES.query = {
         stat("問い合わせたパーティション", `${asked.length} / ${state.account.partitions}`), stat("整合性", LEVEL_NAMES[consistency]), stat("リージョン", reply.region)),
         h("div", { class: "card-body" }, h("div", { class: `banner ${routed ? "info" : "warn"}`, style: "margin:0 0 12px" },
           routed ? `パーティションキー ${compact(result.partitionKey)} で絞り込めたので、それを持つ物理パーティション p${asked[0]?.[0]} の論理パーティションだけを読みました。`
+            : Object.values(result.indexes ?? {}).some(Boolean) ? "パーティションキーで絞り込めないため全ての物理パーティションに問い合わせ、それぞれインデックスで読むアイテムを絞り込みました。"
             : "パーティションキーで絞り込めないため、全ての物理パーティションで WHERE を評価し、ドライバーで結果をまとめました。アイテムが増えるほど遅くなります。"),
-          h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "物理パーティション"), h("th", { class: "num" }, "読んだ時点の LSN"), h("th", {}, "答えたメンバー"))),
-            h("tbody", {}, asked.map(([p, lsn]) => h("tr", {}, h("td", {}, `p${p}`), h("td", { class: "num mono" }, lsn), h("td", { class: "mono" }, result.members?.[p] ? `n${result.members[p]}` : "—"))))),
+          h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "物理パーティション"), h("th", { class: "num" }, "読んだ時点の LSN"), h("th", {}, "答えたメンバー"),
+              h("th", {}, "インデックス"), h("th", { class: "num" }, "読んだアイテム"))),
+            h("tbody", {}, asked.map(([p, lsn]) => h("tr", {}, h("td", {}, `p${p}`), h("td", { class: "num mono" }, lsn), h("td", { class: "mono" }, result.members?.[p] ? `n${result.members[p]}` : "—"),
+              h("td", { class: "mono" }, result.indexes?.[p] ?? (routed ? "パーティションキー" : "なし（全件）")), h("td", { class: "num mono" }, result.scanned?.[p] ?? "—"))))),
+          h("p", { class: "hint" }, indexHint(result)),
           h("p", { class: "hint" }, "パーティションごとに、それぞれの LSN の時点を読みます。パーティションをまたいで同じ瞬間を読む保証はありません。")));
     }
     fill(this.output, tabs, body);
   },
 };
+function indexHint(result) {
+  const declared = state.account.containers[PAGES.query.container]?.indexes ?? [];
+  const used = [...new Set(Object.values(result.indexes ?? {}).filter(Boolean))];
+  if (used.length) return `WHERE の ${used.join("・")} の条件でインデックスを引き、当たったアイテムだけを読んで WHERE を確かめました。`;
+  return declared.length ? `このコンテナーのインデックスは ${declared.join("・")} です。これらへの等値・範囲・IN の条件があれば、インデックスで絞り込めます。`
+    : "このコンテナーにはインデックスがありません。kotoy start の --indexes や topology.json の containers でパスを指定すると作られます。";
+}
 function stat(label, value) { return h("div", { class: "stat" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value)); }
 
 // ---------- change feed ----------
@@ -1385,7 +1583,12 @@ function flowSteps(run) {
       add(s.start, who, `${target}へ${what}を${s.kind === "log" ? "ログ経由で" : "直接"}頼む（p${s.partition}） → ${result}`, `${(s.end - s.start).toFixed(1)} ms、${wan}`);
     }
     else if (s.kind === "wait") add(s.start, who, `全リージョンが LSN ${s.lsn} を取り込むのを待つ（global LSN）`, `${(s.end - s.start).toFixed(1)} ms`);
-    else if (s.kind === "retry") add(s.at, who, "書き込みリージョンが拒否した（Bounded staleness の上限を超えて遅れているリージョンがある）。20 ms 後に再試行する");
+    else if (s.kind === "retry") add(s.at, who, {
+      throttled: "書き込みリージョンが拒否した（Bounded staleness の上限を超えて遅れているリージョンがある）。20 ms 後に再試行する",
+      unreachable: `書き込みリージョン ${s.region} が答えない。topology.json を読み直し、書き込みリージョンが移るのを待って再試行する`,
+      not_write_region: `${s.region} はもう書き込みリージョンではない（epoch ${s.epoch} の書き込みリージョンは別）。新しい書き込みリージョンへ送り直す`,
+      fenced: `${s.region} は計画フェイルオーバーのため書き込みを止めている。移動が終わるのを待って再試行する`,
+    }[s.reason] ?? `再試行する（${s.reason}）`);
     else if (s.kind === "avoid") add(s.at, who, `${s.members.map(m => `${s.region} n${m}`).join("、")} は直前の読み取りで答えなかったので、あと回しにする（p${s.partition}）`, "応答しないメンバーを毎回待たないため。数秒たつと元の順に戻す");
     else if (s.kind === "fallback") add(s.at, who, `追いついたメンバーがないので、p${s.partition} の書き込みリージョン ${writerOf(s.partition)} で読む`);
   }
@@ -1428,7 +1631,7 @@ function timeline(run) {
     return svg("text", { x: end ? Math.min(lx, W - right) - 8 : lx, y: ly, class: `call-label ${kind ? `label-${kind}` : ""}`, "text-anchor": end ? "end" : "start" }, text);
   };
   const lanes = [{ key: "driver", label: `${run.region} ドライバー` }];
-  for (const region of a.regions) for (let m = 1; m <= a.members; m++) lanes.push({ key: `${region}/${m}`, label: `n${m}`, region, member: m });
+  for (const region of a.regions) for (const m of membersOf(region)) lanes.push({ key: `${region}/${m}`, label: `n${m}`, region, member: m });
   let y = top; const laneY = {}; const regionTop = {};
   for (const lane of lanes) {
     if (lane.region && regionTop[lane.region] == null) { y += gap; regionTop[lane.region] = y; }
@@ -1451,8 +1654,9 @@ function timeline(run) {
     g.push(svg("text", { x: lane.region ? 64 : 8, y: ly + 4, class: "lane-label" }, lane.label, role === "leader" ? " ★" : ""));
   }
   for (const region of a.regions) {
-    g.push(svg("text", { x: 8, y: laneY[`${region}/1`] + 4, class: "region-label" }, region),
-      region === writerOf(run.partition ?? Number(Object.keys(run.reply.result.partitions ?? { 0: 0 })[0])) ? svg("text", { x: 8, y: laneY[`${region}/1`] + 18 }, "書き込み") : null);
+    const firstY = laneY[`${region}/${membersOf(region)[0]}`];
+    g.push(svg("text", { x: 8, y: firstY + 4, class: "region-label" }, region),
+      region === writerOf(run.partition ?? Number(Object.keys(run.reply.result.partitions ?? { 0: 0 })[0])) ? svg("text", { x: 8, y: firstY + 18 }, "書き込み") : null);
   }
   // the driver's own time: from receiving the request to answering it, with the waits
   const gy = laneY.driver;
@@ -1552,10 +1756,10 @@ function requestDetail(r) {
   const a = state.account;
   state.ctx.region = a.regions.includes(saved.ctx?.region) ? saved.ctx.region : a.writeRegions[0];
   state.ctx.consistency = a.levels.includes(saved.ctx?.consistency) ? saved.ctx.consistency : a.consistency;
-  state.ctx.member = saved.ctx?.member && Number(saved.ctx.member) <= a.members ? saved.ctx.member : "";
+  state.ctx.member = saved.ctx?.member && membersOf(state.ctx.region).includes(Number(saved.ctx.member)) ? saved.ctx.member : "";
   renderNav(); renderContext();
   for (const region of a.regions) execute("session", {}, { log: false, region }).catch(() => {});
-  addEvent("info", "コンソールに接続しました", `${a.regions.join(", ")} · ${a.partitions} パーティション · ${a.members} メンバー`);
+  addEvent("info", "コンソールに接続しました", `${a.regions.join(", ")} · ${a.partitions} パーティション · ${a.regions.map(r => `${r} ${membersOf(r).length}`).join("・")} メンバー`);
   go(location.hash.slice(1) || "overview", { push: false });
   poll();
 })();

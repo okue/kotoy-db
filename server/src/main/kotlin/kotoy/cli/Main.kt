@@ -2,9 +2,11 @@ package kotoy.cli
 
 import kotoy.console.runConsole
 import kotoy.driver.runDriver
+import kotoy.launch.ReplicaOptions
 import kotoy.launch.Shape
-import kotoy.launch.runStart
+import kotoy.launch.runAccount
 import kotoy.node.runNode
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -12,12 +14,20 @@ import kotlin.system.exitProcess
 
 private val usage = """
     usage:
-      kotoy start DIRECTORY [options]                    run the account in DIRECTORY and its web console
-      kotoy node TOPOLOGY.json DIRECTORY REGION MEMBER   run member MEMBER of every partition in REGION
-      kotoy driver TOPOLOGY.json REGION [MEMBER]         serve one client session (JSON Lines on stdin/stdout)
-      kotoy console TOPOLOGY.json PORT                   serve the web console on 127.0.0.1:PORT (0 picks a port)
+      kotoy start DIRECTORY [options]              run the account in DIRECTORY, every member on this machine
+      kotoy control DIRECTORY --hosts ... [options]
+                                                   run the account's control plane and console; members run on their hosts
+      kotoy node ACCOUNT DIRECTORY REGION MEMBER [--bind HOST]
+                                                   run member MEMBER of every partition in REGION
+      kotoy driver ACCOUNT REGION [MEMBER]         serve one client session (JSON Lines on stdin/stdout)
+      kotoy console ACCOUNT [--listen ADDRESS]     serve a web console without the control plane (no failover or member changes)
 
-    start options (all but --console-port only shape a new account; an existing one keeps its topology.json):
+    ACCOUNT is the control plane's URL (http://HOST:PORT/), several separated by commas when it has replicas, or the
+    account's topology.json on this machine. A control plane that listens beyond loopback wants a token: set
+    KOTOY_TOKEN, or read it from DIRECTORY/token.
+
+    start and control options (all but --listen only shape a new account; an existing one keeps its topology.json):
+      --listen [HOST:]PORT     where the console and the HTTP API listen (default: 127.0.0.1:0, a free port)
       --regions A,B,...        regions (default: local)
       --write-regions A,B,...  the region that commits each partition's writes, given to p0, p1, ... in turn
                                (default: the first region for every partition)
@@ -25,10 +35,34 @@ private val usage = """
       --partitions N           physical partitions (default: 1, or one per write region)
       --consistency LEVEL      strong, bounded, session, prefix or eventual (default: session)
       --rtt A/B=MS,...         simulated round trip between two regions, in milliseconds
-      --console-port PORT      web console port on 127.0.0.1 (default: 0, a free port)
+      --auto-failover SECONDS  move a partition's writes to another region once its write region has had
+                               no working leader this long (default: off; the console can still move them)
+      --indexes /PATH,...      paths of the orders container to keep in a secondary index
+      --hosts R=HOST,...       control only, instead of --regions and --members: one entry per member, in member
+                               order, such as tokyo=10.0.0.1,tokyo=10.0.0.2,osaka=10.0.1.1. A member listens on one
+                               port per partition, from HOST:PORT if given, else from 7100
+
+    control plane replicas (control only; each replica is a kotoy control with its own DIRECTORY):
+      --peers ID=HOST:PORT,... the Raft address of every replica, the same on each, such as
+                               1=10.0.0.9:7090,2=10.0.1.9:7090,3=10.0.2.9:7090 (default: one replica on loopback)
+      --id ID                  which of the peers this replica is
+      --site NAME              where this replica runs, such as tokyo (default: control)
+                               One replica creates the account (with --hosts); the others start without it.
+
+    node options:
+      --bind HOST              the interface to listen on, such as 0.0.0.0 (default: the host of its address)
 """.trimIndent()
 
-private val shapeOptions = setOf("regions", "write-regions", "members", "partitions", "consistency", "rtt")
+private val shapeOptions = setOf("regions", "write-regions", "members", "partitions", "consistency", "rtt", "auto-failover",
+    "indexes", "hosts")
+
+private val replicaOptions = setOf("peers", "id", "site")
+
+/** `1=10.0.0.9:7090,2=10.0.1.9:7090` as replica number to Raft address. */
+private fun peers(text: String): Map<Int, String> = text.split(',').map(String::trim).filter(String::isNotEmpty).associate { entry ->
+    val (id, address) = entry.split('=', limit = 2).also { require(it.size == 2) { "--peers looks like 1=10.0.0.9:7090,2=10.0.1.9:7090" } }
+    requireNotNull(id.trim().toIntOrNull()) { "--peers numbers the replicas: 1=HOST:PORT" } to address.trim()
+}
 
 /** Splits `DIRECTORY --name value --other=value` into positional arguments and options. */
 private fun options(args: List<String>, known: Set<String>): Pair<List<String>, Map<String, String>> {
@@ -50,10 +84,22 @@ private fun options(args: List<String>, known: Set<String>): Pair<List<String>, 
     return positional to options
 }
 
+/** `tokyo=10.0.0.1,tokyo=10.0.0.2,osaka=10.0.1.1` as region to hosts, regions in the order they first appear. */
+private fun hosts(text: String): Map<String, List<String>> {
+    val hosts = LinkedHashMap<String, MutableList<String>>()
+    for (entry in text.split(',').map(String::trim).filter(String::isNotEmpty)) {
+        val (region, host) = entry.split('=', limit = 2).also { require(it.size == 2 && it.all(String::isNotBlank)) { "--hosts looks like tokyo=10.0.0.1,osaka=10.0.1.1" } }
+        hosts.getOrPut(region.trim()) { mutableListOf() } += host.trim()
+    }
+    return hosts
+}
+
 private fun shape(options: Map<String, String>): Shape? {
     if (options.keys.none { it in shapeOptions }) return null
     val defaults = Shape()
-    val regions = options["regions"]?.split(',')?.map(String::trim) ?: defaults.regions
+    val hosts = options["hosts"]?.let(::hosts)
+    require(hosts == null || "regions" !in options && "members" !in options) { "--hosts names the regions and members itself" }
+    val regions = hosts?.keys?.toList() ?: options["regions"]?.split(',')?.map(String::trim) ?: defaults.regions
     val writeRegions = options["write-regions"]?.split(',')?.map(String::trim) ?: listOf(regions.first())
     return Shape(
         regions = regions,
@@ -66,6 +112,9 @@ private fun shape(options: Map<String, String>): Shape? {
             val (regions, ms) = pair.split('=', limit = 2).also { require(it.size == 2) { "--rtt looks like tokyo/osaka=10" } }
             regions.trim() to requireNotNull(ms.trim().toLongOrNull()) { "--rtt looks like tokyo/osaka=10" }
         } ?: defaults.rttMs,
+        automaticFailoverSeconds = options["auto-failover"]?.let { requireNotNull(it.toLongOrNull()) { "--auto-failover takes seconds" } },
+        indexes = options["indexes"]?.split(',')?.map(String::trim)?.filter(String::isNotEmpty) ?: emptyList(),
+        hosts = hosts,
     )
 }
 
@@ -79,24 +128,35 @@ fun main(args: Array<String>) {
     try {
         val rest = args.drop(1)
         when (args[0]) {
-            "start" -> {
-                val (positional, options) = options(rest, shapeOptions + "console-port")
+            "start", "control" -> {
+                val (positional, options) = options(rest, shapeOptions + replicaOptions + "listen")
                 require(positional.size == 1) { usage }
-                val port = options["console-port"]?.let { requireNotNull(it.toIntOrNull()) { "Invalid console port" } } ?: 0
-                runStart(Path.of(positional[0]), shape(options), port)
+                val launch = args[0] == "start"
+                require(!launch || "hosts" !in options) { "kotoy start runs every member on this machine; --hosts is for kotoy control" }
+                require(!launch || options.keys.none(replicaOptions::contains)) { "kotoy start runs one control plane replica; --peers is for kotoy control" }
+                val directory = Path.of(positional[0])
+                require(launch || Files.exists(directory.resolve("control.json")) || "hosts" in options || "peers" in options) {
+                    "kotoy control needs --hosts for a new account"
+                }
+                val replica = ReplicaOptions(options["id"]?.let { requireNotNull(it.toIntOrNull()) { "--id is a number" } },
+                    options["site"], options["peers"]?.let(::peers))
+                runAccount(directory, shape(options), options["listen"] ?: "127.0.0.1:0", launch, replica)
             }
             "node" -> {
-                require(rest.size == 4) { usage }
-                runNode(Path.of(rest[0]), Path.of(rest[1]), rest[2], rest[3].toInt())
+                val (positional, options) = options(rest, setOf("bind"))
+                require(positional.size == 4) { usage }
+                val member = requireNotNull(positional[3].toIntOrNull()) { "MEMBER is a number" }
+                runNode(positional[0], Path.of(positional[1]), positional[2], member, options["bind"])
                 exitProcess(0)
             }
             "driver" -> {
                 require(rest.size in 2..3) { usage }
-                runDriver(Path.of(rest[0]), rest[1], rest.getOrNull(2)?.toInt() ?: 1)
+                runDriver(rest[0], rest[1], rest.getOrNull(2)?.toInt())
             }
             "console" -> {
-                require(rest.size == 2) { usage }
-                runConsole(Path.of(rest[0]), rest[1].toInt())
+                val (positional, options) = options(rest, setOf("listen"))
+                require(positional.size == 1) { usage }
+                runConsole(positional[0], options["listen"] ?: "127.0.0.1:0")
             }
             else -> throw IllegalArgumentException(usage)
         }

@@ -8,7 +8,9 @@ import org.apache.ratis.protocol.RaftClientRequest
 import org.apache.ratis.statemachine.TransactionContext
 import org.apache.ratis.statemachine.impl.BaseStateMachine
 import org.apache.ratis.util.LifeCycle.State
+import org.apache.ratis.thirdparty.com.google.protobuf.ByteString
 import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.node.ObjectNode
 import java.io.IOException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
@@ -20,11 +22,12 @@ internal fun nowMs(): Double = java.time.Instant.now().let { it.epochSecond * 10
 /** Answers waiting document reads when they expire. One daemon thread serves every group in the process. */
 private val waitTimer = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("document-waits").factory())
 
-internal class PartitionStateMachine(open: () -> ReplicaSnapshots) : BaseStateMachine() {
-    private val snapshots = lazy(open)
+internal class PartitionStateMachine(private val options: PartitionOptions = PartitionOptions(),
+    open: () -> ReplicaSnapshots) : BaseStateMachine() {
+    private val snapshots = lazy { open().also { DocumentPartition(it.replica, options).ensureIndexes() } }
     private val empty = MutationBatch(emptyList())
     private val replica get() = snapshots.value.replica
-    private val documents get() = DocumentPartition(replica)
+    private val documents get() = DocumentPartition(replica, options)
 
     /** A document read parked until the partition changes (long poll), so remote callers need not poll. */
     private class Waiter(val command: JsonNode, val minIndex: Long, val future: CompletableFuture<Message>)
@@ -57,6 +60,28 @@ internal class PartitionStateMachine(open: () -> ReplicaSnapshots) : BaseStateMa
             "raft" to raftStatus())
     }
 
+    /**
+     * The write lease, held by the leader of a write region while the control plane confirms it still writes
+     * ([PartitionOptions.leases]): the epoch it was granted for, and until when (System.nanoTime). Kept in memory
+     * only; a new leader asks for its own.
+     */
+    @Volatile private var lease: Pair<Long, Long>? = null
+
+    /** Extends the lease for [epoch] to [until] (System.nanoTime), counted from when the member asked for it. */
+    fun extendLease(epoch: Long, until: Long) {
+        synchronized(this) {
+            val held = lease
+            lease = if (held != null && held.first == epoch && held.second > until) held else epoch to until
+        }
+    }
+
+    /** How many nanoseconds of the lease for [epoch] are left; zero without one. */
+    fun leaseLeft(epoch: Long): Long = lease?.takeIf { it.first == epoch }?.let { maxOf(0, it.second - System.nanoTime()) } ?: 0
+
+    /** This replica's LSN, global LSN and epoch, read under the same lock as log application. */
+    @Synchronized
+    fun partitionState(): PartitionState = documents.state()
+
     /** The document LSN and the globally applied LSN, read under the same lock as log application. */
     @Synchronized
     fun documentStatus(): Pair<Long, Long> = documents.let { it.lsn to it.global }
@@ -79,6 +104,8 @@ internal class PartitionStateMachine(open: () -> ReplicaSnapshots) : BaseStateMa
     private fun resumeFromSnapshot() {
         lifeCycle.transition(State.STARTING)
         snapshots.value.restore(groupId.uuid)?.let(::setLastAppliedTermIndex)
+        // An installed snapshot may come from a member built for other indexed paths.
+        documents.ensureIndexes()
         lifeCycle.transition(State.RUNNING)
     }
 
@@ -95,11 +122,20 @@ internal class PartitionStateMachine(open: () -> ReplicaSnapshots) : BaseStateMa
         return snapshots.value.save(groupId.uuid, point)
     }
 
+    /**
+     * Runs on the leader before a command enters the log. Without a valid lease, a write is marked `no_lease`
+     * in the log entry itself, so that every member refuses it alike; the lease is the leader's, not the log's.
+     */
     override fun startTransaction(request: RaftClientRequest): TransactionContext {
-        try {
+        val command = try {
             decodeCommand(request.message.content)
         } catch (failure: Exception) {
             throw IOException("Invalid command: ${failure.message}", failure)
+        }
+        if (options.leases && command is ReplicatedCommand.DocWrite && leaseLeft(command.epoch) == 0L) {
+            val marked = (json.readTree(request.message.content.newInput()) as ObjectNode).put("no_lease", true)
+            return TransactionContext.newBuilder().setStateMachine(this).setClientRequest(request)
+                .setLogData(ByteString.copyFrom(json.writeValueAsBytes(marked))).build()
         }
         return super.startTransaction(request)
     }
@@ -118,6 +154,8 @@ internal class PartitionStateMachine(open: () -> ReplicaSnapshots) : BaseStateMa
             is ReplicatedCommand.DocReplicate -> documents.replicate(position, command)
             is ReplicatedCommand.DocAck -> documents.ack(position, command)
             is ReplicatedCommand.DocRead -> documents.read(position, command)
+            is ReplicatedCommand.DocEpoch -> documents.startEpoch(position, command)
+            is ReplicatedCommand.DocFence -> documents.fence(position, command)
         }
         updateLastAppliedTermIndex(entry.term, entry.index)
         recordAdvance(before)
@@ -195,7 +233,11 @@ internal class PartitionStateMachine(open: () -> ReplicaSnapshots) : BaseStateMa
         val info = division.info
         return mapOf("role" to info.currentRole.name.lowercase(), "term" to info.currentTerm,
             "leader" to info.leaderId?.toString(), "last" to division.raftLog.nextIndex,
-            "commit" to division.raftLog.lastCommittedIndex + 1)
+            "commit" to division.raftLog.lastCommittedIndex + 1,
+            // The oldest log entry kept, and the last snapshot: the log before it has been dropped.
+            "logStart" to division.raftLog.startIndex + 1,
+            "snapshot" to stateMachineStorage.latestSnapshot?.termIndex?.index?.let { it + 1 },
+            "peers" to division.group.peers.map { it.id.toString() }.sorted())
     }
 
     @Synchronized

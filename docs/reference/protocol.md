@@ -1,6 +1,6 @@
 # ドライバーのプロトコル
 
-`kotoy driver` は、標準入力から1行1つの JSON 要求を読み、標準出力に1行1つの応答を書きます。要求は1件ずつ順に処理します。Python の `Client` はこのプロトコルの薄い包みです。
+`kotoy driver` は、標準入力から1行1つの JSON 要求を読み、標準出力に1行1つの応答を書きます。要求は1件ずつ順に処理します。Python の `Client` は、このプロトコルを呼ぶ薄いラッパーです。
 
 ```text
 ← {"ready":true}                                       起動したとき
@@ -41,7 +41,8 @@
 | `not_found` | `replace`・`delete` の対象がない |
 | `precondition_failed` | `if_match` が対象の `_lsn` と違う |
 | `throttled` | Bounded staleness の上限を超えて遅れているリージョンがあり、`throttleTimeoutMs` の間に追いつかなかった。`lag` に `{"versions", "millis"}` |
-| `not_write_region` | 書き込みリージョンでないグループに届いた（設定の誤り） |
+| `not_write_region`・`fenced` | 書き込みリージョンが移った・移っている途中で、ドライバーが 30 秒再試行しても書き込めなかった |
+| `no_lease` | 書き込みリージョンがコントロールプレーンからリースを借りられず、ドライバーが 30 秒再試行しても書き込めなかった（[書き込みのリース](../architecture/multi-region.md#書き込みのリース)） |
 
 `ok` 以外では何も書きません。`results` は操作ごとの判定です。
 
@@ -51,15 +52,16 @@
 | --- | --- | --- | --- |
 | `read` | `container`、`id`、`partition_key` | `consistency`、`member` | `{"item": アイテム or null, "lsn", "member", "session"}` |
 | `read_partition` | `container`、`partition_key` | `consistency`、`member` | `{"items": [...], "lsn", "member", "session"}`。`id` 順 |
-| `query` | `container`、`query` | `parameters`、`partition_key`、`consistency`、`member` | `{"items", "partitionKey", "partitions", "members", "session"}` |
+| `query` | `container`、`query` | `parameters`、`partition_key`、`consistency`、`member` | `{"items", "partitionKey", "partitions", "members", "indexes", "scanned", "session"}` |
 
 - **`consistency`:** アカウントのレベル以下。省くとアカウントのレベル。
-- **`member`:** Consistent prefix と Eventual で読むメンバー（1 からメンバー数）。応答しなければ次のメンバーを試す。
+- **`member`:** Consistent prefix と Eventual で読むメンバー（そのリージョンのメンバー番号）。応答しなければ次のメンバーを試す。
 - **`lsn`:** どの LSN の状態を読んだか。
 - **`member`（結果）:** 答えたメンバーの番号。
 - **`parameters`:** `[{"name": "@x", "value": 1}]` か `{"@x": 1}`。名前は `@` で始まる。
 - **`partitionKey`（結果）:** 1つの論理パーティションに絞れたときの値。絞れなければ `null`。
 - **`partitions`・`members`（結果）:** 問い合わせた物理パーティションごとに、読んだ LSN と答えたメンバー。
+- **`indexes`・`scanned`（結果）:** 物理パーティションごとに、使ったインデックスのパス（使わなければ `null`）と、読んだアイテムの数。
 
 SQL の構文は [SQL クエリ](../guides/sql.md)、実行の流れは[クエリの実行](../architecture/query.md)にあります。
 
@@ -70,15 +72,15 @@ SQL の構文は [SQL クエリ](../guides/sql.md)、実行の流れは[クエ�
 | `session` | — | セッショントークン `{"物理パーティション番号": LSN}` |
 | `set_session` | `token` | 渡したトークンと今のトークンの大きい方にそろえ、結果のトークンを返す |
 | `clear_session` | — | トークンを空にして返す |
-| `status` | — | 物理パーティションごとに `{リージョン: {"lsn", "global", "mode", "acks", "applied"}}` の配列。答えないリージョンは `{"error": …}` |
+| `status` | — | 物理パーティションごとに `{リージョン: {"lsn", "global", "mode", "acks", "applied", "epoch", "fenced", "feedStart", "lost"}}` の配列。答えないリージョンは `{"error": …}`。項目は[状態を確認する](../guides/python.md#状態を確認する) |
 | `ready` | `timeout_ms`（既定 60000） | 全リージョンの全グループにリーダーが立つまで待ち、`{"ready": true}` |
 
 ## 上限と時間
 
 | 項目 | 値 |
 | --- | --- |
-| キー（コンテナー名・パーティションキー・id） | UTF-16 で 64 KiB |
-| 1つの要求の文書の合計 | 256 KiB |
+| キー（コンテナー名・パーティションキー・id） | UTF-8 で 64 KiB |
+| 1つの要求のアイテムの JSON の合計（UTF-8） | 256 KiB |
 | 1つの Raft 命令 | 512 KiB |
 | Raft への要求の待ち時間 | 3秒 × 最大6回（リーダーが交代すれば次のメンバーへ） |
 | 1メンバーへの読み取りの待ち時間 | 2秒。応答しなければ次のメンバーを試し、そのメンバーを5秒間後回しにする |

@@ -20,8 +20,8 @@ data class RequestReceipt(val index: Long, val result: String)
  * The state of one member of one Raft group, in its own RocksDB directory.
  *
  * - The default column family holds the items, keyed in JVM string order (UTF-16BE).
- * - The `kotoy-replication-v1` column family holds the applied log position, request receipts and the
- *   records of the partition (LSN, change feed, acknowledgements).
+ * - The `kotoy-replication-v1` column family holds the applied log position, request receipts, the
+ *   records of the partition (LSN, change feed, acknowledgements) and the secondary index entries.
  *
  * Every apply writes items, records and the applied position in one synchronous WriteBatch, so a crash
  * never leaves them out of step. Log indexes start at one.
@@ -37,6 +37,7 @@ class RocksReplica private constructor(
         /** Single-byte namespaces in the metadata family. */
         private const val RECEIPTS: Byte = 1
         private const val RECORDS: Byte = 2
+        private const val INDEX: Byte = 3
 
         /** Opens the replica in [directory], creating it when the directory is empty. */
         fun open(directory: Path): RocksReplica {
@@ -181,19 +182,53 @@ class RocksReplica private constructor(
     fun records(start: String, exclusive: Boolean, end: String, limit: Int) =
         metadataPage(RECORDS, start, exclusive, end, limit)
 
+    private fun indexKey(key: String) = byteArrayOf(INDEX) + encodedKey(key)
+
+    /** Secondary index entries from [start] (unless [exclusive]) to [end] in key order, at most [limit] of them. */
+    @Synchronized
+    fun indexEntries(start: String, exclusive: Boolean, end: String, limit: Int): List<String> =
+        metadataPage(INDEX, start, exclusive, end, limit).keys.toList()
+
+    /**
+     * Replaces every secondary index entry with [entries], in one batch. The entries derive from the
+     * items alone, so this changes no applied position: the caller rebuilds when the indexed paths change.
+     */
+    @Synchronized
+    fun rebuildIndexes(entries: Collection<String>) {
+        check(!closed)
+        WriteBatch().use { write ->
+            write.deleteRange(handles[1], byteArrayOf(INDEX), byteArrayOf((INDEX + 1).toByte()))
+            for (entry in entries) write.put(handles[1], indexKey(entry), ByteArray(0))
+            db.write(syncWrites, write)
+        }
+    }
+
     /**
      * Applies item mutations and partition records at [index] in one batch. With a request ID, a repeated
      * request changes nothing and returns its first receipt; without one, the result is not stored.
      * A request ID identifies one logical operation throughout the lifetime of this group.
+     * [indexes] adds (non-null value) or removes secondary index entries. [receipts] stores or, for null,
+     * removes the receipts of requests another member of the account applied first.
      */
     @Synchronized
     fun applyWrite(index: Long, items: MutationBatch, records: MutationBatch, requestId: UUID?,
-        result: String): RequestReceipt {
+        result: String, indexes: MutationBatch = MutationBatch(emptyList()),
+        receipts: Map<UUID, String?> = emptyMap()): RequestReceipt {
         val update = { write: WriteBatch ->
             write.append(items)
             for ((key, value) in records.mutations) {
                 if (value == null) write.delete(handles[1], recordKey(key))
                 else write.put(handles[1], recordKey(key), value.encodeToByteArray())
+            }
+            for ((key, value) in indexes.mutations) {
+                if (value == null) write.delete(handles[1], indexKey(key)) else write.put(handles[1], indexKey(key), ByteArray(0))
+            }
+            for ((id, stored) in receipts) {
+                if (stored == null) write.delete(handles[1], receiptKey(id))
+                else {
+                    val bytes = stored.encodeToByteArray(throwOnInvalidSequence = true)
+                    write.put(handles[1], receiptKey(id), ByteBuffer.allocate(Long.SIZE_BYTES + bytes.size).putLong(index).put(bytes).array())
+                }
             }
         }
         if (requestId != null) return persistRequest(index, requestId, result, update)
