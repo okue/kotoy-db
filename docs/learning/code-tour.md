@@ -237,7 +237,7 @@ Cosmos DB の `LEFT(s, n)` と `RIGHT(s, n)`（文字列の先頭・末尾の n 
 
 書き込みリージョン以外のリージョンを切り離す障害を足します。[ロードマップ](../roadmap.md#検証約束が守られていることを確かめる)の「障害の種類を増やす」の一部です。
 
-- **変える場所:** [jepsen.py](../../python/kotoydb/jepsen.py) の `NEMESES` と `Nemesis._fault`。`partition` の分岐が書き込みリージョンを `account.isolate` で切り離しているので、それにならって書き込みリージョン以外を選びます。`Nemesis.__init__` は、`partition` と `mixed` のときだけアカウントが `faults=True` かを確かめます。新しい障害もこの確認に加えます。`mixed` は決まった障害の中から選ぶので、新しい障害を `mixed` にも入れるかを決めます。
+- **変える場所:** [jepsen.py](../../python/kotoydb/jepsen.py) の `NEMESES` と `Nemesis._fault`。`partition` の分岐が書き込みリージョンを `account.isolate` で切り離しているので、それにならって書き込みリージョン以外を選びます。`Nemesis.__init__` は、`partition`・`skip`・`mixed` のときだけアカウントが `faults=True` かを確かめます。新しい障害もこの確認に加えます。`mixed` は決まった障害の中から選ぶので、新しい障害を `mixed` にも入れるかを決めます。
 - **確かめ方:** `examples/jepsen.py --nemesis <新しい名前>` を各整合性レベルで動かし、フェイルオーバーが起きないこと、Strong と Bounded の書き込みが待たされることを確かめます。[test_jepsen.py](../../python/test_jepsen.py) に短い実行のテストを足します。
 
 ### 演習 5: Bounded staleness の T を検査する

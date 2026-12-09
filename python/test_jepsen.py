@@ -1,8 +1,9 @@
+import random
 import tempfile
 import unittest
 
 from kotoydb import LocalAccount
-from kotoydb.jepsen import History, check, run
+from kotoydb.jepsen import History, Nemesis, check, run
 
 
 class Recorder:
@@ -214,6 +215,18 @@ class FailoverCheckerTest(unittest.TestCase):
              .failovers({1: 2}))
         self.assertEqual(check(h.history, "eventual")["checks"]["valid"]["examples"][0]["message"],
                          "a write applied twice")
+
+
+class NemesisTest(unittest.TestCase):
+    def test_skip_needs_a_network_it_can_cut_and_three_regions(self):
+        class Account:
+            faults = "faults.json"
+            regions = ("tokyo", "osaka")
+        with self.assertRaisesRegex(ValueError, "three regions"):
+            Nemesis(Account(), History(), "skip", 1.0, random.Random(1))
+        Account.faults, Account.regions = None, ("tokyo", "osaka", "virginia")
+        with self.assertRaisesRegex(ValueError, "faults=True"):
+            Nemesis(Account(), History(), "skip", 1.0, random.Random(1))
 
 
 class JepsenRunTest(unittest.TestCase):

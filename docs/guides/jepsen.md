@@ -8,6 +8,7 @@
 ./gradlew :server:installDist
 PYTHONPATH=python python3 examples/jepsen.py --consistency strong --nemesis mixed --auto-failover 2 --duration 30
 PYTHONPATH=python python3 examples/jepsen.py --consistency session --nemesis partition --interval 6 --auto-failover 2
+PYTHONPATH=python python3 examples/jepsen.py --consistency session --nemesis skip --interval 5 --duration 20
 ```
 
 tokyo（書き込み）・osaka・virginia の3リージョン（各3メンバー、物理パーティション1つ）を一時ディレクトリーに起動し、終わると消します。RTT は tokyo–osaka 10ms、tokyo–virginia 80ms、osaka–virginia 90ms（擬似）です。各リージョンのクライアントが、1つの論理パーティションにある数個のアイテムを読み書きします。検査に通れば終了コード 0、違反があれば 1 で終わります。
@@ -19,7 +20,7 @@ tokyo（書き込み）・osaka・virginia の3リージョン（各3メンバ�
 | オプション | 既定値 | 意味 |
 | --- | --- | --- |
 | `--consistency` | `strong` | アカウントの整合性レベル。検査もこのレベルの約束で行います |
-| `--nemesis` | `mixed` | 注入する障害。`none`、`kill`、`pause`、`region`、`partition`、`mixed`（ランダムに混ぜる） |
+| `--nemesis` | `mixed` | 注入する障害。`none`、`kill`、`pause`、`region`、`partition`、`skip`、`mixed`（ランダムに混ぜる） |
 | `--interval` | `3` | 1つの障害を続ける秒数。障害の間も同じ秒数だけ空けます |
 | `--auto-failover` | なし | コントロールプレーンから書き込みリージョンのリーダーが見えない状態（停止や分断）がこの秒数続くと、自動フェイルオーバーします。リースも有効になります（[書き込みのリース](../architecture/multi-region.md#書き込みのリース)） |
 | `--duration` | `30` | クライアントが操作を続ける秒数 |
@@ -30,7 +31,7 @@ tokyo（書き込み）・osaka・virginia の3リージョン（各3メンバ�
 | `--history` | なし | 履歴を JSON Lines で保存するファイル |
 | `--compare` | なし | 同じ履歴を、他のレベルの約束でも検査します |
 
-Python から直接使うこともできます。アカウントは、物理パーティションが1つの `LocalAccount` です。障害はメンバー番号1〜3を止めるので、メンバーを足し引きしていないアカウントを使います。`partition` と `mixed` の障害には、`faults=True` で作ったアカウントが要ります。
+Python から直接使うこともできます。アカウントは、物理パーティションが1つの `LocalAccount` です。障害はメンバー番号1〜3を止めるので、メンバーを足し引きしていないアカウントを使います。`partition`、`skip`、`mixed` の障害には、`faults=True` で作ったアカウントが要ります。`skip` には3つ以上のリージョンが要ります。
 
 ```python
 from kotoydb import LocalAccount
@@ -51,7 +52,9 @@ print(format_report(check(history, "session")))
 | `region` | どのパーティションの書き込みリージョンでもない1リージョンの全プロセスを停止する | Strong の書き込みは時間切れ、Bounded は K 回で拒否されます。そのリージョンのクライアントは読めません |
 | `partition` | いまの書き込みリージョンと、ほかのリージョン・コントロールプレーンの間の通信を止める（`LocalAccount.isolate()`） | 書き込みリージョンはリースが切れると書き込みを止めます。`--auto-failover` があれば、ほかのリージョンへ自動フェイルオーバーし、戻った旧書き込みリージョンは届かなかった書き込みを取り消します |
 
-`mixed` は、障害のたびに4つからランダムに1つを選びます。
+| `skip` | 書き込みリージョンを切り離し、残りのうち進んでいるほうのリージョンを止めたまま、2回強制フェイルオーバーする（遅れているほうへ移し、追いついた元の書き込みリージョンへ戻す） | 止めたリージョンは、1回目で取り消された書き込みを持ったまま、2つ先の epoch に戻ります。そこで取り消した件数を `rejoined` として記録します。止めた時点で進んでいた LSN の差（`ahead`）が 0 なら、取り消すものはありません |
+
+`mixed` は、障害のたびに `kill`、`pause`、`region`、`partition` からランダムに1つを選びます。
 
 ## 記録する履歴
 
@@ -136,4 +139,5 @@ failover to epoch 2 at LSN 455: 40 acknowledged writes undone, up to 40 versions
 - **1つの論理パーティションだけを検査します。** パーティションをまたぐ操作は、Cosmos DB と同じくトランザクションの対象外です。
 - **Bounded staleness の T（秒）は検査しません。** K（版の数）だけを検査します。
 - **分断は、書き込みリージョンの切り離しだけです。** 書き込みリージョン以外のリージョンの切り離し、コントロールプレーンだけの切り離し、片方向の分断は注入しません。時計のずれも注入しません。
-- **同時に起きる障害は1つです。** 前の障害を取り除いてから、次の障害を入れます。
+- **障害を重ねるのは `skip` だけです。** ほかの障害は、前の障害を取り除いてから次の障害を入れます。
+- **epoch を飛ばしたリージョンは、移動先になりません。** `skip` は、止めたリージョンを戻してから次の障害に進みます。epoch を飛ばしたリージョンが移動先になる場合（[epoch を飛ばしたリージョン](../architecture/multi-region.md#epoch-を飛ばしたリージョン)）は、単体テストだけで確かめています。検査器は、epoch e の移動先が epoch e-1 の履歴を持っていたとして履歴をたどるためです。

@@ -2,7 +2,7 @@
 
 Workers in every region write unique values to a few items of one logical partition and read them back.
 Every operation is recorded as an invoke event followed by ok, fail (it surely did not happen) or info
-(the outcome is unknown). A nemesis kills, pauses or isolates nodes meanwhile. Afterwards the checker
+(the outcome is unknown). A nemesis kills, pauses, stops or isolates nodes meanwhile. Afterwards the checker
 verifies the guarantees of the consistency level.
 
 All items share one logical partition, so every write has an LSN from one sequence: the version order is
@@ -25,7 +25,7 @@ import time
 from .client import LEVELS, KotoyError, WriteRejectedError
 
 PARTITION_KEY = "jepsen"
-NEMESES = ("none", "kill", "pause", "region", "partition", "mixed")
+NEMESES = ("none", "kill", "pause", "region", "partition", "skip", "mixed")
 MIXED = ("kill", "pause", "region", "partition")
 
 # Which checks each level must pass. The others are still reported, for comparison.
@@ -123,8 +123,10 @@ class Nemesis:
     def __init__(self, account, history, kind, interval, rng):
         if kind not in NEMESES:
             raise ValueError(f"nemesis must be one of {NEMESES}")
-        if kind in ("partition", "mixed") and getattr(account, "faults", None) is None:
+        if kind in ("partition", "skip", "mixed") and getattr(account, "faults", None) is None:
             raise ValueError(f"nemesis {kind} cuts the network: create the LocalAccount with faults=True")
+        if kind == "skip" and len(account.regions) < 3:
+            raise ValueError("nemesis skip moves the writes twice past a stopped region: it needs three regions")
         self.account, self.history, self.kind, self.interval, self.rng = account, history, kind, interval, rng
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -133,8 +135,96 @@ class Nemesis:
     def _record(self, f, value):
         self.history.add(process="nemesis", type="info", f=f, value=value)
 
+    def _positions(self):
+        """Each region's (epoch, LSN), the furthest any of its members that answer reports; None if none answers."""
+        [partition] = self.account._api("status")
+        return {region: max(((m["epoch"]["epoch"], m["lsn"]) for m in members if "error" not in m), default=None)
+                for region, members in partition["regions"].items()}
+
+    def _wait_epoch(self, region, epoch, timeout=30.0):
+        deadline = time.monotonic() + timeout
+        while (self._positions()[region] or (-1, 0))[0] < epoch:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{region} did not join epoch {epoch} in {timeout} s")
+            time.sleep(0.2)
+
+    def _wait_caught_up(self, region, other, timeout=10.0):
+        """Waits, at most `timeout` seconds, until region has every LSN other has now; region is a replica of other."""
+        target = self._positions()[other]
+        deadline = time.monotonic() + timeout
+        while target and (self._positions()[region] or (-1, 0)) < target and time.monotonic() < deadline:
+            time.sleep(0.2)
+
+    def _undone(self, region, epoch, timeout=5.0):
+        """How many writes region undid when it joined epoch, as the control plane's events tell (None if unknown).
+        The control plane records the event just after the region joins, so it may take a moment to appear."""
+        deadline = time.monotonic() + timeout
+        while True:
+            for event in reversed(self.account.events()):
+                if event.get("kind") == "rejoined" and event.get("region") == region and event.get("epoch") == epoch:
+                    return event.get("undone")
+            if time.monotonic() > deadline:
+                return None
+            time.sleep(0.2)
+
+    def _force(self, region):
+        reply = self.account.failover(0, region, force=True)
+        self._record("failover", dict(to=region, epoch=reply["epoch"], start=reply.get("start")))
+        return reply["epoch"]
+
+    def _skip(self):
+        """Stops one region through two forced failovers, so that it comes back two epochs behind.
+
+        The write region is cut off first, and of the other two regions the one further along is stopped: it then
+        holds writes that the other, which takes over, never received. The first failover undoes them while the
+        stopped region is away; it undoes them when it joins the epoch after, even below where that one started.
+        The writes move back to the first write region, once it has caught up with the second (at most 10 s).
+        """
+        first = self.account.write_region()
+        self._record("isolate", first)
+        self.account.isolate(first)
+        # A call sent before the cut still returns, and a feed request waits up to 1 s for writes: let those land
+        # before comparing, or the region that looks behind may still catch up.
+        time.sleep(1.5)
+        positions = self._positions()
+        stopped, second = sorted((r for r in self.account.regions if r != first),
+                                 key=lambda r: positions[r] or (-1, 0), reverse=True)[:2]
+        self._record("stop_region", dict(region=stopped, ahead=(positions[stopped] or (0, 0))[1]
+                                         - (positions[second] or (0, 0))[1]))
+        for member in (1, 2, 3):
+            self.account.stop_node(stopped, member)
+
+        def undo():
+            self.account.heal()
+            for member in (1, 2, 3):
+                self.account.start_node(stopped, member)
+            self._record("start_region", stopped)
+            epoch = self.account.epoch()
+            try:
+                self._wait_epoch(stopped, epoch)
+                self._record("rejoined", dict(region=stopped, epoch=epoch, undone=self._undone(stopped, epoch)))
+            except TimeoutError as error:
+                self._record("error", str(error))
+
+        try:
+            epoch = self._force(second)
+            self.account.heal()
+            self._record("heal", first)
+            self._wait_epoch(first, epoch)
+            self._wait_caught_up(first, second)
+            self._record("isolate", second)
+            self.account.isolate(second)
+            self._force(first)
+            self.account.heal()
+            self._record("heal", second)
+        except (KotoyError, TimeoutError) as error:
+            self._record("error", str(error))
+        return undo
+
     def _fault(self, kind):
         regions = self.account.regions
+        if kind == "skip":
+            return self._skip()
         if kind == "partition":
             # The write region, cut off from the other regions and the control plane: the case failovers are for.
             region = self.account.write_region()
