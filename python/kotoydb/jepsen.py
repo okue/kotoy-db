@@ -1,6 +1,8 @@
 """Jepsen-style testing for an account: record a history under faults, then check it.
 
 Workers in every region write unique values to a few items of one logical partition and read them back.
+Some writes are batches of two items, and some replace an item only if it is still the version the worker
+read (if_match).
 Every operation is recorded as an invoke event followed by ok, fail (it surely did not happen) or info
 (the outcome is unknown). A nemesis kills, pauses, stops or isolates nodes meanwhile. Afterwards the checker
 verifies the guarantees of the consistency level.
@@ -29,14 +31,17 @@ NEMESES = ("none", "kill", "pause", "region", "partition", "skip", "mixed")
 MIXED = ("kill", "pause", "region", "partition")
 
 # Which checks each level must pass. The others are still reported, for comparison.
+# Batches and conditional writes are decided in the write region, so every level keeps their promises.
+WRITES = {"valid", "atomic", "conditional", "convergence"}
 REQUIRED = {
-    "strong": {"valid", "prefix", "linearizable", "session", "monotonic", "convergence", "lost"},
-    "bounded": {"valid", "prefix", "bounded", "monotonic", "convergence"},
-    "session": {"valid", "prefix", "session", "monotonic", "convergence"},
-    "prefix": {"valid", "prefix", "convergence"},
-    "eventual": {"valid", "convergence"},
+    "strong": WRITES | {"prefix", "linearizable", "session", "monotonic", "lost"},
+    "bounded": WRITES | {"prefix", "bounded", "monotonic"},
+    "session": WRITES | {"prefix", "session", "monotonic"},
+    "prefix": WRITES | {"prefix"},
+    "eventual": set(WRITES),
 }
-CHECKS = ("valid", "prefix", "linearizable", "bounded", "session", "monotonic", "convergence", "lost")
+CHECKS = ("valid", "atomic", "conditional", "prefix", "linearizable", "bounded", "session", "monotonic",
+          "convergence", "lost")
 
 
 # ---- recording ----
@@ -80,25 +85,53 @@ def _items(items):
 def _worker(client, history, process, region, keys, deadline, rng):
     orders = client.container("orders")
     counter = 0
+    # key -> [value, version, epoch] this worker last read, the version a conditional write expects.
+    seen = {}
+
+    def values(chosen):
+        nonlocal counter
+        result = {}
+        for key in chosen:
+            counter += 1
+            result[key] = process * 1_000_000 + counter
+        return result
+
+    def write(call, **event):
+        """Records a write: its invoke, then ok with its position, fail if surely not written, or info."""
+        history.add(process=process, region=region, type="invoke", f="write", **event)
+        try:
+            result = call()
+            history.add(process=process, region=region, type="ok", f="write", lsn=result["lsn"],
+                        epoch=result["epoch"], **event)
+        except WriteRejectedError as error:
+            # The write region rejected it: nothing was written.
+            history.add(process=process, region=region, type="fail", f="write", error=error.status, **event)
+        except KotoyError as error:
+            # Timeouts and lost connections: the write may or may not have happened.
+            history.add(process=process, region=region, type="info", f="write", error=str(error), **event)
+
     while time.monotonic() < deadline:
         key = rng.choice(keys)
         roll = rng.random()
-        if roll < 0.5:
-            counter += 1
-            value = process * 1_000_000 + counter
-            history.add(process=process, region=region, type="invoke", f="write", key=key, value=value)
-            try:
-                result = orders._write("upsert", doc=_item(key, value))
-                history.add(process=process, region=region, type="ok", f="write", key=key, value=value,
-                            lsn=result["lsn"], epoch=result["epoch"])
-            except WriteRejectedError as error:
-                # The write region rejected it: nothing was written.
-                history.add(process=process, region=region, type="fail", f="write", key=key, value=value,
-                            error=error.status)
-            except KotoyError as error:
-                # Timeouts and lost connections: the write may or may not have happened.
-                history.add(process=process, region=region, type="info", f="write", key=key, value=value,
-                            error=str(error))
+        batch = 0.3 <= roll < 0.4 and len(keys) > 1
+        conditional = 0.4 <= roll < 0.5 and key in seen
+        if roll < 0.5 and not (batch or conditional):
+            [(key, value)] = values([key]).items()
+            write(lambda: orders._write("upsert", doc=_item(key, value)), key=key, value=value)
+        elif batch:
+            # A batch of two items; half of them replace the second only if it is the version last read.
+            first, second = rng.sample(keys, 2)
+            writes = values([first, second])
+            base = {second: seen[second]} if second in seen and rng.random() < 0.5 else {}
+            ops = [dict(op="upsert", doc=_item(first, writes[first])),
+                   dict(op="replace", doc=_item(second, writes[second]), if_match=base[second][1]) if base
+                   else dict(op="upsert", doc=_item(second, writes[second]))]
+            write(lambda: orders._write("batch", partition_key=PARTITION_KEY, ops=ops), writes=writes, base=base)
+        elif conditional:
+            [(key, value)] = values([key]).items()
+            base = {key: seen[key]}
+            write(lambda: orders._write("replace", doc=_item(key, value), if_match=base[key][1]),
+                  key=key, value=value, base=base)
         else:
             f = "read" if roll < 0.85 else "read_all"
             history.add(process=process, region=region, type="invoke", f=f, key=key if f == "read" else None)
@@ -111,6 +144,8 @@ def _worker(client, history, process, region, keys, deadline, rng):
                     items = reply["items"]
                 history.add(process=process, region=region, type="ok", f=f, key=key if f == "read" else None,
                             lsn=reply["lsn"], epoch=reply["epoch"], items=_items(items))
+                for name, (value, version) in _items(items).items():
+                    seen[name] = [value, version, reply["epoch"]]
             except KotoyError as error:
                 # A read changes nothing, so a failed read is simply a failure.
                 history.add(process=process, region=region, type="fail", f=f, key=key if f == "read" else None,
@@ -430,11 +465,17 @@ class Checker:
             if op["type"] == "ok" and op["f"] in ("write", "read", "read_all"):
                 op["epoch"] = op.get("epoch", 0)
                 op["position"] = (op["epoch"], op["lsn"])
+            if op["f"] == "write":
+                # A write sets one item, or several in a batch; base holds the versions a conditional one expects.
+                op["writes"] = op.get("writes") or {op["key"]: op["value"]}
+                op["base"] = op.get("base") or {}
         self.anomalies = defaultdict(list)
-        self.writes = {op["value"]: op for op in self.ops if op["f"] == "write"}
+        self.write_ops = [op for op in self.ops if op["f"] == "write"]
+        self.writes = {value: op for op in self.write_ops for value in op["writes"].values()}
         self.reads = [op for op in self.ops if op["f"] in ("read", "read_all") and op["type"] == "ok"]
         self.finals = [op for op in self.reads if op.get("final")]
-        self.keys = sorted({op["key"] for op in self.ops if op.get("key")} |
+        self.keys = sorted({key for op in self.write_ops for key in op["writes"]} |
+                           {op["key"] for op in self.ops if op.get("key")} |
                            {key for op in self.reads for key in op["items"]})
         records = [e for e in history.events if e.get("process") == "final" and e["type"] == "info"]
         self.histories = Histories(next((e["value"] for e in records if e["f"] == "epochs"), {}))
@@ -478,53 +519,97 @@ class Checker:
             self.flag(check, op, message, after_loss=not genuine, epoch=op["epoch"], lsn=op["lsn"], missed=list(first))
 
     def _validate(self):
-        """Every value read was written by an attempt that did not fail, at one place of one history."""
-        # (writing epoch, LSN) -> value: the writes the history knows, from acknowledgements, reads and undo records.
-        self.entries = {}
+        """Every value read was written by an attempt that did not fail, at one place of one history. A batch is
+        one write: wherever one of its values shows up, all of them are."""
+        # (writing epoch, LSN) -> the write there: the writes the history knows, from acknowledgements, reads and
+        # undo records.
+        self.places = {}
 
-        def learn(op, place, value, key, source):
-            known = self.entries.setdefault(place, (value, key))
-            if known != (value, key):
+        def learn(op, place, write, source):
+            known = self.places.setdefault(place, write)
+            if known is not write:
                 self.flag("valid", op, "two writes at one place of the history", place=list(place),
-                          values=[known[0], value], source=source)
+                          values=[list(known["writes"].values()), list(write["writes"].values())], source=source)
 
-        for value, op in self.writes.items():
+        def writer(key, value):
+            write = self.writes.get(value)
+            return write if write is not None and write["writes"].get(key) == value else None
+
+        for op in self.write_ops:
             if op["type"] == "ok":
-                learn(op, (op["epoch"], op["lsn"]), value, op["key"], "write")
+                learn(op, op["position"], op, "write")
         for op in self.reads:
             for key, (value, version) in op["items"].items():
-                write = self.writes.get(value)
-                if write is None or write["key"] != key:
+                write = writer(key, value)
+                if write is None:
                     self.flag("valid", op, "read a value nobody wrote", key=key, value=value)
                     continue
                 if write["type"] == "fail":
                     self.flag("valid", op, "read the value of a failed write", key=key, value=value)
                 elif op.get("complete") is not None and write["invoke"] > op["complete"]:
                     self.flag("valid", op, "read a write that started after the read ended", key=key, value=value)
-                learn(op, (self.histories.writer(op["epoch"], version), version), value, key, "read")
+                learn(op, (self.histories.writer(op["epoch"], version), version), write, "read")
         for region, entry in self.undone:
+            record = dict(process="final", region=region)
             for key, value in entry["writes"].items():
-                write = self.writes.get(value)
-                record = dict(process="final", region=region)
-                if write is None or write["key"] != key or write["type"] == "fail":
+                write = writer(key, value)
+                if write is None or write["type"] == "fail":
                     self.flag("valid", record, "a failover undid a write that never succeeded", key=key, value=value,
                               lsn=entry["lsn"])
                     continue
-                learn(record, (entry["epoch"], entry["lsn"]), value, key, "undone")
-        # A value at two places is a write retried after a failover: only one of them may remain.
-        places = defaultdict(list)
-        for place, (value, _) in self.entries.items():
+                learn(record, (entry["epoch"], entry["lsn"]), write, "undone")
+                if set(entry["writes"]) != set(write["writes"]):
+                    self.flag("atomic", record, "a failover undid part of a batch", lsn=entry["lsn"],
+                              undone=sorted(entry["writes"]), batch=sorted(write["writes"]))
+        # A write at two places is one retried after a failover: only one of them may remain.
+        kept, self.place_of = defaultdict(list), {}
+        for place, write in self.places.items():
+            self.place_of.setdefault(write["index"], place)
             if not self.lost(place):
-                places[value].append(place)
-        for value, kept in places.items():
-            if len(kept) > 1:
-                self.flag("valid", self.writes[value], "a write applied twice", value=value, places=sorted(kept))
+                kept[write["index"]].append((place, write))
+        for found in kept.values():
+            if len(found) > 1:
+                write = found[0][1]
+                self.flag("valid", write, "a write applied twice", values=list(write["writes"].values()),
+                          places=sorted(place for place, _ in found))
         # Per key, the writes known to have happened, by LSN.
         self.versions = defaultdict(list)
-        for (epoch, lsn), (value, key) in self.entries.items():
-            self.versions[key].append((lsn, epoch, value))
+        for (epoch, lsn), write in self.places.items():
+            for key, value in write["writes"].items():
+                self.versions[key].append((lsn, epoch, value))
         for writes in self.versions.values():
             writes.sort()
+
+    def _atomic(self):
+        """A batch is all or nothing: a read of the whole partition that shows one of a batch's values shows the
+        batch's other items too, at its version or a later one. (A read of one item cannot tell.)"""
+        for op in self.reads:
+            if op["f"] != "read_all":
+                continue
+            batches = {}
+            for key, (value, version) in op["items"].items():
+                write = self.writes.get(value)
+                if write is not None and len(write["writes"]) > 1 and write["writes"].get(key) == value:
+                    batches[write["index"]] = (write, version)
+            for write, version in batches.values():
+                missing = sorted(key for key in write["writes"] if (op["items"].get(key) or [None, -1])[1] < version)
+                if missing:
+                    self.flag("atomic", op, "the read shows part of a batch", epoch=op["epoch"], lsn=op["lsn"],
+                              batch=[version, list(write["writes"].values())], missing=missing)
+
+    def _conditional(self):
+        """A conditional write that took effect replaced the very version its worker read: no other write to the
+        item came between them in the history it was written in."""
+        for op in self.write_ops:
+            place = op.get("position") if op["type"] == "ok" else self.place_of.get(op["index"])
+            if not op["base"] or place is None:
+                continue
+            epoch, lsn = place
+            for key, (value, version, _) in op["base"].items():
+                replaced = self._expected(key, (epoch, lsn - 1))
+                if replaced != value:
+                    self.flag("conditional", op, "the write replaced another version than the one it expected",
+                              key=key, expected=[value, version], replaced=replaced, epoch=epoch, lsn=lsn)
 
     def _expected(self, key, position):
         """The value of key in the state at position: the last known write to it in that position's history."""
@@ -615,10 +700,10 @@ class Checker:
                 self.flag("convergence", op, "members disagree after healing", member=op.get("member"),
                           epoch=op["epoch"], lsn=op["lsn"])
         end = max(op["position"] for op in self.finals)
-        for value, op in self.writes.items():
+        for op in self.write_ops:
             if op["type"] == "ok" and not self.lost(op["position"]) and not self.histories.covers(end, op["position"]):
-                self.flag("convergence", op, "an acknowledged write is missing at the end", value=value,
-                          epoch=op["epoch"], lsn=op["lsn"])
+                self.flag("convergence", op, "an acknowledged write is missing at the end",
+                          values=list(op["writes"].values()), epoch=op["epoch"], lsn=op["lsn"])
 
     def _lost(self):
         """Operations whose result a failover undid: acknowledged writes, and reads of state that included them."""
@@ -626,8 +711,8 @@ class Checker:
             if op["type"] != "ok" or op.get("final") or not self.lost(op["position"]):
                 continue
             if op["f"] == "write":
-                self.flag("lost", op, "a failover undid an acknowledged write", value=op["value"], epoch=op["epoch"],
-                          lsn=op["lsn"])
+                self.flag("lost", op, "a failover undid an acknowledged write", values=list(op["writes"].values()),
+                          epoch=op["epoch"], lsn=op["lsn"])
             else:
                 self.flag("lost", op, "the read saw writes that a failover undid", epoch=op["epoch"], lsn=op["lsn"])
 
@@ -658,6 +743,8 @@ class Checker:
             self._validate()
         except KeyError as error:
             raise ValueError(f"the history lacks epoch start LSNs: {error}") from None
+        self._atomic()
+        self._conditional()
         self._prefix()
         self._realtime()
         self._bounded()

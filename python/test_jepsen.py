@@ -16,9 +16,18 @@ class Recorder:
         event["index"] = len(self.history.events)
         self.history.events.append(event)
 
-    def write(self, process, key, value, start, end, lsn=None, outcome="ok", region="tokyo", epoch=0):
-        self._add(process=process, region=region, type="invoke", f="write", key=key, value=value, time=start)
-        self._add(process=process, region=region, type=outcome, f="write", key=key, value=value, time=end,
+    def write(self, process, key, value, start, end, lsn=None, outcome="ok", region="tokyo", epoch=0, base=None):
+        """base maps a key to the [value, version, epoch] a conditional write expects."""
+        fields = dict(key=key, value=value, **({"base": base} if base else {}))
+        self._add(process=process, region=region, type="invoke", f="write", time=start, **fields)
+        self._add(process=process, region=region, type=outcome, f="write", time=end, **fields,
+                  **({"lsn": lsn, "epoch": epoch} if outcome == "ok" else {}))
+        return self
+
+    def batch(self, process, writes, start, end, lsn=None, outcome="ok", region="tokyo", epoch=0, base=None):
+        fields = dict(writes=writes, base=base or {})
+        self._add(process=process, region=region, type="invoke", f="write", time=start, **fields)
+        self._add(process=process, region=region, type=outcome, f="write", time=end, **fields,
                   **({"lsn": lsn, "epoch": epoch} if outcome == "ok" else {}))
         return self
 
@@ -41,12 +50,13 @@ class Recorder:
         return self
 
     def failovers(self, starts, undone=()):
-        """starts maps each later epoch to the LSN it started at; undone lists (region, epoch, lsn, key, value)."""
+        """starts maps each later epoch to the LSN it started at; undone lists (region, epoch, lsn, key, value),
+        or (region, epoch, lsn, writes) for an entry of several items."""
         self._add(process="final", type="info", f="epochs", value={str(e): lsn for e, lsn in starts.items()}, time=99)
         for region in sorted({u[0] for u in undone}):
             self._add(process="final", region=region, type="info", f="lost", time=99, value=[
-                dict(lsn=lsn, epoch=epoch, undone_in=epoch + 1, writes={key: value})
-                for r, epoch, lsn, key, value in undone if r == region])
+                dict(lsn=u[2], epoch=u[1], undone_in=u[1] + 1, writes=u[3] if len(u) == 4 else {u[3]: u[4]})
+                for u in undone if u[0] == region])
         return self
 
 
@@ -142,6 +152,73 @@ class CheckerTest(unittest.TestCase):
         self.assertEqual(report["checks"]["convergence"]["violations"], 3)
         self.assertEqual({e["message"] for e in report["checks"]["convergence"]["examples"]},
                          {"members disagree after healing"})
+
+
+class WritesCheckerTest(unittest.TestCase):
+    """Batches of two items and conditional writes."""
+
+    def test_a_batch_is_seen_whole_and_a_conditional_write_replaces_what_it_read(self):
+        h = (Recorder()
+             .write(0, "a", 1, 0.0, 0.1, lsn=1)
+             .batch(0, {"a": 2, "b": 3}, 0.2, 0.3, lsn=2)
+             .read(1, "a", 0.4, 0.5, lsn=2, item=(2, 2))
+             .write(1, "a", 4, 0.6, 0.7, lsn=3, base={"a": [2, 2, 0]})  # if_match=2 replaced the batch's a
+             .read_all(1, 0.8, 0.9, lsn=3, items={"a": (4, 3), "b": (3, 2)})
+             .batch(0, {"a": 5, "b": 6}, 1.0, 1.1, outcome="fail", base={"b": [0, 1, 0]})  # a stale version
+             .final(3, {"a": (4, 3), "b": (3, 2)}))
+        report = check(h.history, "eventual")
+        self.assertTrue(report["valid"], report)
+        self.assertEqual(violations(report), {})
+
+    def test_part_of_a_batch_breaks_atomicity(self):
+        h = (Recorder()
+             .write(0, "b", 1, 0.0, 0.1, lsn=1)
+             .batch(0, {"a": 2, "b": 3}, 0.2, 0.3, outcome="info")
+             .read_all(1, 0.4, 0.5, lsn=2, items={"a": (2, 2), "b": (1, 1)})  # a from the batch, b from before it
+             .final(2, {"a": (2, 2), "b": (3, 2)}))
+        report = check(h.history, "eventual")
+        self.assertFalse(report["valid"])
+        self.assertEqual(violations(report), {"atomic": 1, "prefix": 1})
+
+    def test_a_failed_batch_shows_nothing(self):
+        h = (Recorder()
+             .batch(0, {"a": 1, "b": 2}, 0.0, 0.1, outcome="fail", base={"b": [9, 1, 0]})
+             .read(1, "a", 0.2, 0.3, lsn=1, item=(1, 1))
+             .final(1, {"a": (1, 1)}))
+        # The read and the final read both show a value of the failed batch.
+        self.assertEqual(violations(check(h.history, "eventual"))["valid"], 2)
+
+    def test_a_conditional_write_over_another_version_is_a_lost_update(self):
+        h = (Recorder()
+             .write(0, "a", 1, 0.0, 0.1, lsn=1)
+             .read(1, "a", 0.2, 0.3, lsn=1, item=(1, 1))
+             .write(0, "a", 2, 0.4, 0.5, lsn=2)
+             .write(1, "a", 3, 0.6, 0.7, lsn=3, base={"a": [1, 1, 0]})  # should have failed: a is at LSN 2
+             .final(3, {"a": (3, 3)}))
+        report = check(h.history, "eventual")
+        self.assertEqual(violations(report), {"conditional": 1})
+        self.assertEqual(report["checks"]["conditional"]["examples"][0]["replaced"], 2)
+
+    def test_a_version_read_before_a_failover_names_another_write_after_it(self):
+        # tokyo wrote a=2 at LSN 2 in epoch 0, which epoch 1 (from LSN 1) undid; osaka then wrote a=4 at LSN 2.
+        # An if_match on LSN 2, read from tokyo, must not replace a=4, which the worker never saw.
+        h = (Recorder()
+             .write(0, "a", 1, 0.0, 0.1, lsn=1)
+             .write(0, "a", 2, 0.2, 0.3, lsn=2)
+             .read(1, "a", 0.4, 0.5, lsn=2, item=(2, 2), region="tokyo")
+             .write(2, "a", 4, 1.0, 1.1, lsn=2, region="osaka", epoch=1)
+             .write(1, "a", 5, 1.2, 1.3, lsn=3, region="osaka", epoch=1, base={"a": [2, 2, 0]})
+             .final(3, {"a": (5, 3)}, epoch=1)
+             .failovers({1: 1}, undone=[("tokyo", 0, 2, "a", 2)]))
+        self.assertEqual(violations(check(h.history, "session"))["conditional"], 1)
+
+    def test_a_failover_undoes_a_batch_whole(self):
+        h = (Recorder()
+             .batch(0, {"a": 1, "b": 2}, 0.0, 0.1, lsn=1)
+             .write(1, "a", 3, 1.0, 1.1, lsn=1, region="osaka", epoch=1)
+             .final(1, {"a": (3, 1)}, epoch=1)
+             .failovers({1: 0}, undone=[("tokyo", 0, 1, {"a": 1})]))  # b was left in place
+        self.assertEqual(violations(check(h.history, "session"))["atomic"], 1)
 
 
 class FailoverCheckerTest(unittest.TestCase):

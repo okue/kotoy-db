@@ -11,7 +11,7 @@ PYTHONPATH=python python3 examples/jepsen.py --consistency session --nemesis par
 PYTHONPATH=python python3 examples/jepsen.py --consistency session --nemesis skip --interval 5 --duration 20
 ```
 
-tokyo（書き込み）・osaka・virginia の3リージョン（各3メンバー、物理パーティション1つ）を一時ディレクトリーに起動し、終わると消します。RTT は tokyo–osaka 10ms、tokyo–virginia 80ms、osaka–virginia 90ms（擬似）です。各リージョンのクライアントが、1つの論理パーティションにある数個のアイテムを読み書きします。検査に通れば終了コード 0、違反があれば 1 で終わります。
+tokyo（書き込み）・osaka・virginia の3リージョン（各3メンバー、物理パーティション1つ）を一時ディレクトリーに起動し、終わると消します。RTT は tokyo–osaka 10ms、tokyo–virginia 80ms、osaka–virginia 90ms（擬似）です。各リージョンのクライアントが、1つの論理パーティションにある数個のアイテムを読み書きします。書き込みの一部は、2件をまとめたバッチと、前に読んだ版を `if_match` に渡す条件付き書き込みです。検査に通れば終了コード 0、違反があれば 1 で終わります。
 
 - **アカウントの設定:** Bounded staleness の T は30秒（K は `--bound`）、Bounded の再試行は2秒、Strong の待ちは5秒です。障害の下で拒否や時間切れが起きやすいように、既定より短くしています。
 - **時間と負荷:** `--duration` に、障害を直した後に全リージョンがそろうのを待つ時間（最大60秒）が加わります。メンバー9つとクライアントで十数個の JVM を動かし、CPU を多く使います。
@@ -67,6 +67,9 @@ print(format_report(check(history, "session")))
 | `info` | 起きたかどうか分からない | Strong の書き込みが、全リージョンの ack を待つ間に時間切れになった（書き込み自体は確定している可能性がある） |
 
 - **一意な値:** 書き込む値はすべて異なります（クライアント番号 × 100万 + 連番）。読んだ値から、どの書き込みかが分かります。
+- **操作の割合:** upsert が3割、バッチが1割、条件付き書き込みが1割、読み取りが5割（1件の読み取り7割、パーティション全体の読み取り3割）です。
+- **バッチ:** 2つのアイテムを1回で書きます。アイテムごとの値を `writes` に記録します。半分は、2つ目を、そのクライアントが前に読んだ版を条件にした replace にします。
+- **条件付き書き込み:** そのクライアントが前に読んだ版を `if_match` にした replace です。期待した版を `base`（値、LSN、読んだときの epoch）に記録します。間に別の書き込みがあれば `precondition_failed` で `fail` になります。
 - **位置:** `ok` の書き込みと読み取りは、LSN と epoch を記録します。
 - **障害:** 障害の開始・終了も、同じ履歴に記録します。
 - **終了時の読み取り:** 障害をすべて取り除いた後、全リージョンの全メンバー（3 × 3）が同じ epoch と LSN にそろうまで待ってから、それぞれの状態を読みます。
@@ -76,7 +79,9 @@ print(format_report(check(history, "session")))
 
 | 検査 | 確認すること | 必須のレベル |
 | --- | --- | --- |
-| `valid` | 読んだ値は、失敗していない書き込みの値である。読み取りの終了後に始まった書き込みの値ではない。1つの位置に2つの書き込みがなく、同じ書き込みが最終的な履歴に2回入っていない | 全レベル |
+| `valid` | 読んだ値は、失敗していない書き込みの値である（失敗したバッチの値は、どのアイテムも見えない）。読み取りの終了後に始まった書き込みの値ではない。1つの位置に2つの書き込みがなく、同じ書き込みが最終的な履歴に2回入っていない | 全レベル |
+| `atomic` | パーティション全体の読み取りがバッチの値を1つでも返したら、バッチのほかのアイテムも、その版かより新しい版で返す。フェイルオーバーは、バッチを丸ごと取り消す | 全レベル |
+| `conditional` | 条件付き書き込みが反映されたなら、置き換えたのは読んだ版そのものである。書いた epoch の履歴で、読んだ版と自分の間に、同じアイテムへの別の書き込みがない | 全レベル |
 | `prefix` | 読み取りが返した状態は、その位置までの書き込みをすべて適用した状態と一致する | Consistent prefix 以上 |
 | `linearizable` | 開始前に終わったどの操作（どのリージョンでも）の位置も、含んでいる | Strong |
 | `bounded` | 開始前に確定を返した書き込みから、K 版より遅れていない。フェイルオーバーが、K 版より前の確定済みの書き込みを取り消していない | Bounded |
@@ -94,6 +99,8 @@ Jepsen の線形化検査（Knossos など）は、操作の並べ方を探索�
 - **フェイルオーバーをまたぐ位置:** 強制フェイルオーバーの後は、取り消された LSN が新しい epoch で別の書き込みに使われます。そのため位置は (epoch, LSN) の組で表します。epoch e の履歴は、epoch e-1 の履歴の e の開始 LSN までと、その後に e で書いた分です。位置 p が位置 q を含むのは、q の LSN が p の LSN 以下で、かつ2つの epoch の履歴が q の LSN まで同じときです。
 - **取り消された位置:** 最後に全リージョンがそろった epoch の履歴に入っていない位置は、フェイルオーバーで取り消された位置です。
 - **結果が不明な書き込み（info）:** 位置が分からないまま扱います。どこかの読み取りがその値を返すか、取り消された記録にあれば、そこで位置が分かります。どこにも現れなかった書き込みは、`prefix` の検査から外します。現れていれば必ずその位置で見えるはずなので、外しても誤検知は起きません。
+- **バッチは1つの書き込み:** バッチは1つの LSN に全アイテムを書きます。どれか1つの値がある位置に見えたら、全アイテムがその位置にあるとして扱います。そのため、一部だけ見える読み取りは `atomic` に加えて `prefix` でも見つかります。
+- **条件付き書き込みの検査:** 書き込んだ位置の1つ前の状態で、そのアイテムが読んだ値のままかを、ほかの検査と同じ「位置の状態」で確かめます。`fail`（`precondition_failed`）は調べません。拒否が正しかったかは、書き込みリージョンが判定した時点が分からないためです。
 - **時刻の比較:** すべてのプロセスが同じホストにあるので、操作の前後関係は、Python 側の単調時計で正しく比べられます。
 
 ### 取り消しによる異常は分けて数える
@@ -111,25 +118,26 @@ Jepsen の線形化検査（Knossos など）は、操作の並べ方を探索�
 `examples/jepsen.py` は、最初に注入した障害の一覧を出し、続けて `format_report` がフェイルオーバーごとの損失と検査の表を出します。違反があれば、検査ごとに最大3件の例を続けて出します。
 
 ```text
-consistency=session valid=True operations={'ok': 3063, 'fail': 5}
-failover to epoch 1 at LSN 169: 36 acknowledged writes undone, up to 36 versions back, over 0.719 s (-0.01 to +0.71 s from the cut)
-failover to epoch 2 at LSN 455: 40 acknowledged writes undone, up to 40 versions back, over 0.744 s (-0.01 to +0.73 s from the cut)
-...
+consistency=session valid=True operations={'ok': 1487, 'fail': 163}
+failover to epoch 1 at LSN 134: 22 acknowledged writes undone, up to 22 versions back, over 0.62 s (-0.10 to +0.52 s from the cut)
+failover to epoch 2 at LSN 377: 31 acknowledged writes undone, up to 31 versions back, over 0.722 s (+0.03 to +0.75 s from the cut)
 | check | required | violations | after loss |
 | --- | --- | ---: | ---: |
 | valid | yes | 0 | 0 |
+| atomic | yes | 0 | 0 |
+| conditional | yes | 0 | 0 |
 | prefix | yes | 0 | 0 |
-| linearizable | no | 191 | 5 |
+| linearizable | no | 163 | 3 |
 | bounded | no | 0 | 0 |
-| session | yes | 0 | 9 |
-| monotonic | yes | 0 | 4 |
+| session | yes | 0 | 4 |
+| monotonic | yes | 0 | 2 |
 | convergence | yes | 0 | 0 |
-| lost | no | 351 | 0 |
-  linearizable: {"message": "stale read: an operation that finished earlier saw a later position", "process": 1, "region": "osaka", "index": 57, "time": 1.486672, "after_loss": false, "epoch": 0, "lsn": 14, "missed": [0, 16]}
+| lost | no | 116 | 0 |
+  linearizable: {"message": "stale read: an operation that finished earlier saw a later position", "process": 1, "region": "osaka", "index": 13, "time": 1.253241, "after_loss": false, "epoch": 0, "lsn": 1, "missed": [0, 2]}
 ```
 
 - **`valid`:** `required` が `yes` の検査の違反が0件なら `True` です。`after loss` は合否に数えません。
-- **`operations`:** 操作の結果の件数です。`info` が多いときは、時間切れが多発しています。
+- **`operations`:** 操作の結果の件数です。`fail` の多くは、条件付き書き込みとバッチの `precondition_failed` です（上の例では163件のうち162件。残りの1件は、切り離された tokyo へ届かなかった読み取り）。`info` が多いときは、時間切れが多発しています。
 - **`failover to epoch …`:** フェイルオーバーごとに、新しい epoch の開始 LSN と、取り消された確定済みの書き込みの件数、開始 LSN から何版先まで取り消されたか、最初の書き込みの開始から最後の書き込みの確定までの秒数です。括弧内は、直前に書き込みリージョンを切り離した時刻からの秒数です。
 - **`required` が `no` の違反:** そのレベルが約束していない振る舞いです。たとえば Session では、他のクライアントが書いた値を古く読むこと（`linearizable` の違反）は正常です。
 - **違反の例:** `index` は履歴の何番目の記録か、`time` は開始からの秒数、`missed` は含んでいなかった位置です。`--history` で保存した JSON Lines と突き合わせて、前後の操作と障害を確認できます。
