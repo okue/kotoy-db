@@ -26,7 +26,7 @@ private val usage = """
     account's topology.json on this machine. A control plane that listens beyond loopback wants a token: set
     KOTOY_TOKEN, or read it from DIRECTORY/token.
 
-    start and control options (all but --listen only shape a new account; an existing one keeps its topology.json):
+    start and control options (all but --listen shape a new account; reopen an existing one without them):
       --listen [HOST:]PORT     where the console and the HTTP API listen (default: 127.0.0.1:0, a free port)
       --regions A,B,...        regions (default: local)
       --write-regions A,B,...  the region that commits each partition's writes, given to p0, p1, ... in turn
@@ -35,8 +35,8 @@ private val usage = """
       --partitions N           physical partitions (default: 1, or one per write region)
       --consistency LEVEL      strong, bounded, session, prefix or eventual (default: session)
       --rtt A/B=MS,...         simulated round trip between two regions, in milliseconds
-      --auto-failover SECONDS  move a partition's writes to another region once its write region has had
-                               no working leader this long (default: off; the console can still move them)
+      --auto-failover SECONDS  move a partition's writes to another region once the control plane has seen
+                               no leader in its write region this long (default: off; the console can still move them)
       --indexes /PATH,...      paths of the orders container to keep in a secondary index
       --hosts R=HOST,...       control only, instead of --regions and --members: one entry per member, in member
                                order, such as tokyo=10.0.0.1,tokyo=10.0.0.2,osaka=10.0.1.1. A member listens on one
