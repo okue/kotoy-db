@@ -79,6 +79,26 @@ class RocksReplicaTest {
         }
     }
 
+    @Test fun aViewKeepsItsStateWhileAppliesGoOnAndTheReplicaClosesOnlyAfterIt() {
+        val replica = RocksReplica.open(folder.root.toPath())
+        replica.apply(1, MutationBatch(listOf(Mutation("a", "1"), Mutation("b", "1"))))
+        val view = replica.view()
+        replica.applyWrite(2, MutationBatch(listOf(Mutation("a", "2"), Mutation("b", null), Mutation("c", "2"))),
+            MutationBatch(listOf(Mutation("lsn", "2"))), null, "")
+        assertEquals("2", replica.get("a"))
+        assertEquals("1", view.get("a"))
+        assertNull(view.record("lsn"))
+        val seen = ArrayList<String>()
+        view.visitItems("a", false, "z") { key, value, last -> seen += "$key=$value$last"; true }
+        assertEquals(listOf("a=1false", "b=1true"), seen)
+        val closing = Thread(replica::close).apply { start() }
+        closing.join(300)
+        assertTrue("the replica waits for its open view", closing.isAlive)
+        view.close()
+        closing.join(10_000)
+        assertFalse(closing.isAlive)
+    }
+
     @Test fun abruptExitOnEitherSideOfApplyRecoversDataAndPositionTogether() {
         val path = folder.root.toPath()
         RocksReplica.open(path).use {

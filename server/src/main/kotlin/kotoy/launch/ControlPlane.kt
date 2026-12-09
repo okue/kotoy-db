@@ -269,7 +269,7 @@ internal class ControlPlane(private val store: ControlStore, private val launche
                 try {
                     val reply = startEpoch(partition, writer, epoch, writer, 0, "writer")
                     if (reply.path("status").asText() == "ok") {
-                        event("resumed", "partition" to partition, "to" to writer, "epoch" to epoch)
+                        event("resumed", "partition" to partition, "to" to writer, "epoch" to epoch, "start" to reply.path("start").asLong())
                     }
                 } catch (_: IOException) {
                     // Next tick.

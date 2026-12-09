@@ -63,9 +63,9 @@ $kotoy driver topology.json tokyo
 → {"op":"ready","timeout_ms":30000}
 ← {"result":{"ready":true}}
 → {"op":"upsert","container":"orders","doc":{"id":"o1","customerId":"c1","total":30}}
-← {"result":{"status":"ok","lsn":1,"items":[{"id":"o1","customerId":"c1","total":30,"_lsn":1,"_ts":1796677254223}],"session":{"0":1}}}
+← {"result":{"status":"ok","lsn":1,"epoch":0,"items":[{"id":"o1","customerId":"c1","total":30,"_lsn":1,"_ts":1796677254223}],"session":{"0":{"epoch":0,"lsn":1}}}}
 → {"op":"query","container":"orders","query":"SELECT VALUE c.total FROM c"}
-← {"result":{"items":[30],"partitionKey":null,"partitions":{"0":1},"members":{"0":1},"session":{"0":1}}}
+← {"result":{"items":[30],"continuation":null,"partitionKey":null,"partitions":{"0":1},"members":{"0":1},"indexes":{"0":null},"scanned":{"0":1},"requests":{"0":1},"session":{"0":{"epoch":0,"lsn":1}}}}
 → {"op":"read","container":"orders","id":"nope"}
 ← {"error":"Expected string field partition_key"}
 ```

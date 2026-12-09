@@ -2,9 +2,12 @@
 
     ./gradlew :server:installDist
     PYTHONPATH=python python3 examples/jepsen.py --consistency strong --nemesis mixed --duration 30
+    PYTHONPATH=python python3 examples/jepsen.py --consistency session --nemesis partition --interval 6 --auto-failover 2
 
 The history is saved as JSON lines (--history). --compare also checks it against every other level, which
 shows what the chosen level does not promise: an eventual history usually fails the strong checks.
+With --auto-failover, cutting off the write region (the partition nemesis) moves its writes to another
+region, and the report shows what each failover undid.
 """
 import argparse
 import tempfile
@@ -27,12 +30,15 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--history", help="where to save the history (JSON lines)")
     parser.add_argument("--compare", action="store_true", help="also check the history against the other levels")
+    parser.add_argument("--auto-failover", type=float, metavar="SECONDS",
+                        help="fail over by itself after the write region has had no leader this long (leases on)")
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as directory:
         account = LocalAccount(directory, regions=("tokyo", "osaka", "virginia"), partitions=1, rtt_ms=RTT,
                                consistency=args.consistency, bounded_staleness=(args.bound, 30.0),
-                               throttle_timeout_ms=2000, strong_timeout_ms=5000)
+                               throttle_timeout_ms=2000, strong_timeout_ms=5000, auto_failover=args.auto_failover,
+                               faults=True)
         with account:
             history = run(account, duration=args.duration, nemesis=args.nemesis, interval=args.interval,
                           clients_per_region=args.clients, keys=args.keys, seed=args.seed)

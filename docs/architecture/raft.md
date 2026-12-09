@@ -17,12 +17,42 @@
 | `doc_write` | 載る | ドライバー。書き込みリージョンのグループだけが受け付ける |
 | `doc_replicate`、`doc_ack` | 載る | レプリケーター。他リージョンの取り込みと、書き込みリージョンへの報告 |
 | `doc_epoch`、`doc_fence` | 載る | コントロールプレーン。書き込みリージョンの切り替えと、計画フェイルオーバー中の書き込みの停止（[フェイルオーバー](multi-region.md#フェイルオーバー)） |
-| `doc_read` | 載る | Strong・Bounded の読み取りとクエリ。ログの位置で読むので、リーダー交代の直後でも古い値を返さない。クエリでは WHERE をメンバーの中で評価する（[クエリの実行](query.md)） |
+| `doc_read` | 載る | Strong・Bounded の読み取りとクエリ。ログの位置で読むので、リーダー交代の直後でも古い値を返さない。読むのは要求を受けたリーダーだけで、適用の後にその位置の状態を読む（[ログに載る読み取り](#ログに載る読み取り)）。クエリは1回で最大 1,000 件を読み、続きは次の `doc_read` で読む（[クエリの実行](query.md#1回の要求で読む件数)） |
 | `barrier` | 載る | ドライバーの起動確認。リーダーが確定できる状態かを確かめる |
 | `doc_read`（stale read） | 載らない | Session・Prefix・Eventual の読み取り。指定したメンバーの適用済み状態を返す |
 | `doc_feed`、`doc_status` | 載らない | change feed と global LSN の問い合わせ。応答を保留できる（long poll） |
 | `doc_lost` | 載らない | フェイルオーバーで取り消した書き込みの一覧 |
 | `doc_trace` | 載らない | Web コンソールの「リクエストの流れ」。そのメンバーが指定の LSN を適用した時刻と、global LSN が届いた時刻を返す。各メンバーは LSN と global LSN が進んだ時刻を、直近 4096 回分だけメモリーに持つ |
+
+## ログに載る読み取り
+
+Strong・Bounded の `doc_read` はログに載るが、ログの適用では読まない。適用で行うのは、適用位置を1つ進めることと、その時点の RocksDB のスナップショット（`RocksReplica.View`）を取ることだけである。どちらもステートマシンのロックの中で一瞬で終わる。
+
+```mermaid
+sequenceDiagram
+    participant D as driver
+    participant L as リーダー
+    participant F as フォロワー
+    participant T as 読み取りのスレッド
+    D->>L: doc_read
+    L->>F: ログの項目を複製
+    F-->>L: 同期書き込みした
+    Note over L: 確定して適用：位置を進め、<br/>その状態の view を取る
+    L->>T: view
+    Note over L: 次の項目（書き込み）を続けて適用する
+    Note over F: 適用：位置を進めるだけで、読まない
+    Note over T: view を走査し、WHERE を評価する
+    T-->>D: 応答
+```
+
+- **読むのはリーダーだけ:** クライアントの要求を受けたメンバー（Ratis の `TransactionContext` の役割が `LEADER`）だけが読む。1件の読み取りは適用の中でそのまま読む。論理パーティションの読み取りとクエリは、プロセスで共有する読み取り用のスレッド（CPU 数）が view を読み、読み終えたら応答を返す。[PartitionStateMachine](../../server/src/main/kotlin/kotoy/partition/PartitionStateMachine.kt) · [DocumentReads](../../server/src/main/kotlin/kotoy/partition/DocumentReads.kt)
+- **後ろの書き込みは待たない:** Ratis は `applyTransaction` の応答が完了するのを待たずに、次の項目を適用する。そのため、走査が長くても、後ろの書き込みの適用と応答は先に進む。
+- **線形化可能性:** view はログのその位置の状態なので、読むのが遅れても、返す値はその位置で読んだ場合と同じになる。応答は確定の後なので、読み取りはログの位置で起きたとみなせる。
+- **フォロワーの応答:** 読まないメンバーは `unanswered` を返す。この応答は普通は捨てられるが、Ratis は各メンバーの再送用キャッシュにも応答を残す。リーダーが替わって同じ要求が再送されると、新しいリーダーのキャッシュからこの応答が返ることがある。`GroupClient` はこれを受けると、新しい要求としてログに載せ直す。[GroupClient](../../server/src/main/kotlin/kotoy/partition/GroupClient.kt)
+- **ログを通さない読み取り:** Session・Prefix・Eventual の `doc_read` も、ロックの中では view を取るだけにし、走査はロックの外で行う。そのメンバーのログの適用は、走査を待たない。
+- **view とレプリカの寿命:** view を開いている間、RocksDB は閉じない。スナップショットのインストールで古いレプリカを閉じるときは、開いている view が閉じるのを待つ。
+- **適用の費用:** 適用位置を進めるだけなので、RocksDB には同期せずに書く（[書き込みの成功から SSTable ができるまで](storage.md#書き込みの成功から-sstable-ができるまで)）。
+- **残る費用:** 読み取りもログの項目なので、リーダーとフォロワーがログに同期書き込みする。書き込みと同じ順番でディスクに書くので、Strong・Bounded の読み取りが続くと、書き込みの応答も遅くなる（[1リージョンの測定結果](../performance/single-region.md)）。
 
 ## 読み取りの鮮度
 

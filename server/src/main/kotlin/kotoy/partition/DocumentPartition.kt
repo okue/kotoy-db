@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import kotoy.storage.Mutation
 import kotoy.storage.MutationBatch
 import kotoy.storage.RocksReplica
-import kotoy.sql.Query
 import kotoy.topology.json
 import kotoy.topology.string
 import java.util.UUID
@@ -29,30 +28,14 @@ internal data class PartitionState(val lsn: Long, val global: Long, val epoch: L
  */
 internal data class Bound(val versions: Long, val millis: Long)
 
-/**
- * A query's WHERE clause and parameter values. Each replica applies it to the items it scans, so only
- * matching items travel back; [limit] stops the scan once that many matched.
- */
-internal data class ItemFilter(val query: Query, val parameters: Map<String, JsonNode>, val limit: Int?)
-
-/** The `query`, `parameters` and `limit` of a doc_read command, or null when it carries no query. */
-internal fun itemFilter(command: JsonNode): ItemFilter? {
-    val text = command.get("query")?.takeUnless { it.isNull }?.textValue() ?: return null
-    val query = Query.parse(text)
-    val parameters = command.path("parameters").fields().asSequence().associate { it.key to it.value }
-    val missing = query.parameterNames - parameters.keys
-    require(missing.isEmpty()) { "No value for query parameter ${missing.first()}" }
-    val limit = command.get("limit")?.takeUnless { it.isNull }?.intValue()?.also { require(it > 0) { "Expected a positive limit" } }
-    return ItemFilter(query, parameters, limit)
-}
-
 private val empty = MutationBatch(emptyList())
 private const val FEED = "feed/"
 private const val ACK = "ack/"
 private const val LOST = "lost/"
 
 internal fun feedKey(lsn: Long) = FEED + "%020d".format(lsn)
-private fun lostKey(lsn: Long) = LOST + "%020d".format(lsn)
+/** An undone write, by the epoch that undid it and its LSN: a later failover may undo another write at the same LSN. */
+private fun lostKey(epoch: Long, lsn: Long) = LOST + "%020d/%020d".format(epoch, lsn)
 
 private fun batch(values: Map<String, String?>) = MutationBatch(values.map { (key, value) -> Mutation(key, value) })
 
@@ -74,7 +57,8 @@ internal fun stamp(doc: String, lsn: Long, ts: Long): String {
  * Roles change only through epochs. Epoch 0 is the account's first write region, fixed by the first write
  * or replay. A failover starts a later epoch ([epoch]): the new write region continues from its LSN, and
  * every other region undoes the LSNs above that point, which only the old write region had, by restoring
- * the values each feed entry recorded before it (`before`). The undone entries stay under `lost/`.
+ * the values each feed entry recorded before it (`before`). The undone entries stay under `lost/`. A region
+ * still short of that point keeps its LSN and replays the rest from the new write region.
  * Feed entries are dropped once every region applied them and [PartitionOptions.feedRetention] newer
  * ones exist, so the undone ones are always still there.
  */
@@ -208,7 +192,7 @@ internal class DocumentPartition(private val replica: RocksReplica, private val 
         val everywhere = if (command.regions.isEmpty()) next else global
         if (command.regions.isEmpty()) records["global"] = next.toString()
         trim(records, next, everywhere)
-        return Triple(mapOf("status" to "ok", "lsn" to next, "ts" to command.ts, "results" to results), writes, records)
+        return Triple(mapOf("status" to "ok", "lsn" to next, "epoch" to epoch, "ts" to command.ts, "results" to results), writes, records)
     }
 
     /**
@@ -308,82 +292,30 @@ internal class DocumentPartition(private val replica: RocksReplica, private val 
             entry.path("before").fields().forEach { (key, value) -> values[key] = value.textValue() }
             entry.get("id")?.textValue()?.let { receipts[UUID.fromString(it)] = null }
             records[feedKey(undone)] = null
-            records[lostKey(undone)] = json.writeValueAsString((entry as ObjectNode).put("undoneInEpoch", command.epoch))
+            records[lostKey(command.epoch, undone)] = json.writeValueAsString((entry as ObjectNode).put("lsn", undone)
+                .put("undoneInEpoch", command.epoch))
         }
         if (writer) acks().keys.forEach { records[ACK + it] = null }
         records["epoch"] = json.writeValueAsString(mapOf("epoch" to command.epoch, "writer" to command.writer, "start" to start))
         records["mode"] = command.role
         records["fenced"] = null
-        records["lsn"] = start.toString()
+        // A region behind the new write region keeps what it has and replays the rest from the new write region's feed.
+        records["lsn"] = minOf(head, start).toString()
         records["global"] = minOf(global, start).toString()
         val (items, index) = changes(values)
         replica.applyWrite(position, items, batch(records), null, "", index, receipts)
-        return mapOf("index" to position, "status" to "ok", "start" to start, "undone" to (head - start), "epoch" to command.epoch)
+        return mapOf("index" to position, "status" to "ok", "start" to start, "undone" to maxOf(0L, head - start), "epoch" to command.epoch)
     }
 
     // ---- reads ----
 
-    fun read(position: Long, command: ReplicatedCommand.DocRead): Map<String, Any?> {
+    /** Gives a log read its place at [position]. The member that answers it reads [reads], taken right after. */
+    fun pass(position: Long) {
         replica.applyWrite(position, empty, empty, null, "")
-        return snapshot(command.key, command.prefix, command.filter)
     }
 
-    /** Query evaluation never throws, so a read applied from the log cannot stop the state machine. */
-    private fun snapshot(key: String?, prefix: String?, filter: ItemFilter?): Map<String, Any?> {
-        if (key != null) {
-            val items = replica.get(key)?.let { mapOf(key to it) } ?: emptyMap()
-            return mapOf("lsn" to lsn, "global" to global, "items" to items)
-        }
-        val start = checkNotNull(prefix)
-        val indexed = filter?.let { indexScan(start, it) }
-        if (indexed != null) {
-            val (path, keys) = indexed
-            val items = LinkedHashMap<String, String>()
-            for (candidate in keys) replica.get(candidate)?.let { items[candidate] = it }
-            return mapOf("lsn" to lsn, "global" to global, "items" to matching(items, filter),
-                "index" to path, "scanned" to items.size)
-        }
-        val scanned = replica.scan(start, start.dropLast(1) + "\u0001").filterKeys { it.startsWith(start) }
-        return mapOf("lsn" to lsn, "global" to global, "items" to if (filter == null) scanned else matching(scanned, filter),
-            "index" to null, "scanned" to scanned.size)
-    }
-
-    /**
-     * The item keys under [prefix] that the most selective usable index finds for [filter], in key order,
-     * with the indexed path; null when no indexed path narrows the query. Equality beats a range.
-     */
-    private fun indexScan(prefix: String, filter: ItemFilter): Pair<String, List<String>>? {
-        val container = prefix.substringBefore('\u0000')
-        val candidates = options.indexes[container].orEmpty().mapNotNull { path ->
-            filter.query.indexRanges(path.removePrefix("/").split("/"), filter.parameters)?.let { path to it }
-        }
-        val (path, ranges) = candidates.minByOrNull { (_, ranges) ->
-            if (ranges.all { it.low != null && it.low == it.high }) 0 else 1
-        } ?: return null
-        val keys = sortedSetOf<String>()
-        for (range in ranges) {
-            val (low, high) = IndexKeys.bounds(container, path, range) ?: continue
-            var from = low
-            var exclusive = false
-            while (true) {
-                val page = replica.indexEntries(from, exclusive, high, 1024)
-                for (entry in page) IndexKeys.itemKey(entry).takeIf { it.startsWith(prefix) }?.let(keys::add)
-                if (page.size < 1024) break
-                from = page.last()
-                exclusive = true
-            }
-        }
-        return path to keys.toList()
-    }
-
-    private fun matching(items: Map<String, String>, filter: ItemFilter): Map<String, String> {
-        val matched = LinkedHashMap<String, String>()
-        for ((key, value) in items) {
-            if (filter.limit != null && matched.size >= filter.limit) break
-            if (filter.query.matches(json.readTree(value), filter.parameters)) matched[key] = value
-        }
-        return matched
-    }
+    /** The replica as it is now, to read on any thread while applies go on; close it when done. */
+    fun reads() = DocumentReads(replica.view(), options)
 
     /**
      * Whether a parked read has news for its caller: for `doc_feed`, an LSN after `after`;
@@ -401,11 +333,7 @@ internal class DocumentPartition(private val replica: RocksReplica, private val 
             "applied" to replica.lastApplied, "epoch" to (epochRecord() ?: mapOf("epoch" to 0)),
             "fenced" to fenced, "feedStart" to (replica.record("feed_start")?.toLong() ?: 1L),
             "lost" to replica.records(LOST, false, LOST + "\uFFFF", 10_000).size)
-        "doc_read" -> {
-            val minimum = command.path("min_lsn").asLong(0)
-            if (lsn < minimum) mapOf("behind" to lsn)
-            else snapshot(command.get("key")?.textValue(), command.get("prefix")?.textValue(), itemFilter(command))
-        }
+        "doc_read" -> reads().use { it.read(command) }
         "doc_feed" -> {
             val after = command.path("after").asLong(0)
             val limit = command.path("limit").asInt(64).coerceIn(1, 256)
@@ -416,8 +344,14 @@ internal class DocumentPartition(private val replica: RocksReplica, private val 
             }
             mapOf("lsn" to lsn, "global" to global, "entries" to entries, "epoch" to epoch, "mode" to mode)
         }
-        "doc_lost" -> mapOf("entries" to replica.records(LOST, false, LOST + "\uFFFF", command.path("limit").asInt(50).coerceIn(1, 500))
-            .map { (key, value) -> (json.readTree(value) as ObjectNode).apply { remove("before"); put("lsn", key.removePrefix(LOST).toLong()) } })
+        "doc_lost" -> {
+            // Pages in the order of the epochs that undid them; `after` is the `cursor` of the last entry read.
+            val after = command.get("after")?.takeUnless { it.isNull }?.textValue()
+            val limit = command.path("limit").asInt(50).coerceIn(1, 500)
+            mapOf("entries" to replica.records(LOST + (after ?: ""), after != null, LOST + "\uFFFF", limit).map { (key, value) ->
+                (json.readTree(value) as ObjectNode).apply { remove("before"); put("cursor", key.removePrefix(LOST)) }
+            })
+        }
         else -> error("Unknown document read")
     }
 }

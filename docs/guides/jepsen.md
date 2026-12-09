@@ -1,12 +1,13 @@
 # Jepsen 風に整合性を検査する
 
-[multi region のアカウント](README.md#構成を選ぶ)に対して、複数リージョンのクライアントから同時に読み書きします。その間にプロセスの停止などの障害を注入し、記録した履歴が整合性レベルの約束を守っているかを、実行後に検査します。考え方は [Jepsen](https://jepsen.io/) にならっています。これまでの検査結果は[リージョン間の複製と整合性](../architecture/multi-region.md#障害を注入した検査の結果)にあります。
+[multi region のアカウント](README.md#構成を選ぶ)に対して、複数リージョンのクライアントから同時に読み書きします。その間にプロセスの停止やネットワーク分断などの障害を注入し、記録した履歴が整合性レベルの約束を守っているかを、実行後に検査します。書き込みリージョンを切り離して自動フェイルオーバーを起こせば、フェイルオーバーで取り消された確定済みの書き込み（RPO）も数えます。考え方は [Jepsen](https://jepsen.io/) にならっています。これまでの検査結果は、リージョン間の複製と整合性の[分断とフェイルオーバーの検査結果](../architecture/multi-region.md#分断とフェイルオーバーの検査結果)と[障害を注入した検査の結果](../architecture/multi-region.md#障害を注入した検査の結果)にあります。
 
 ## 実行する
 
 ```sh
 ./gradlew :server:installDist
-PYTHONPATH=python python3 examples/jepsen.py --consistency strong --nemesis mixed --duration 30
+PYTHONPATH=python python3 examples/jepsen.py --consistency strong --nemesis mixed --auto-failover 2 --duration 30
+PYTHONPATH=python python3 examples/jepsen.py --consistency session --nemesis partition --interval 6 --auto-failover 2
 ```
 
 tokyo（書き込み）・osaka・virginia の3リージョンを起動します。RTT は tokyo–osaka 10ms、tokyo–virginia 80ms、osaka–virginia 90ms（擬似）です。各リージョンのクライアントが、1つの論理パーティションにある数個のアイテムを読み書きします。検査に通れば終了コード 0、違反があれば 1 で終わります。
@@ -14,8 +15,9 @@ tokyo（書き込み）・osaka・virginia の3リージョンを起動します
 | オプション | 既定値 | 意味 |
 | --- | --- | --- |
 | `--consistency` | `strong` | アカウントの整合性レベル。検査もこのレベルの約束で行います |
-| `--nemesis` | `mixed` | 注入する障害。`none`、`kill`、`pause`、`region`、`mixed`（ランダムに混ぜる） |
+| `--nemesis` | `mixed` | 注入する障害。`none`、`kill`、`pause`、`region`、`partition`、`mixed`（ランダムに混ぜる） |
 | `--interval` | `3` | 1つの障害を続ける秒数。障害の間も同じ秒数だけ空けます |
+| `--auto-failover` | なし | 書き込みリージョンにリーダーがない状態がこの秒数続くと、自動フェイルオーバーします。リースも有効になります（[書き込みのリース](../architecture/multi-region.md#書き込みのリース)） |
 | `--duration` | `30` | クライアントが操作を続ける秒数 |
 | `--clients` | `1` | リージョンごとのクライアント数 |
 | `--bound` | `5` | Bounded staleness の K（版の数） |
@@ -24,14 +26,15 @@ tokyo（書き込み）・osaka・virginia の3リージョンを起動します
 | `--history` | なし | 履歴を JSON Lines で保存するファイル |
 | `--compare` | なし | 同じ履歴を、他のレベルの約束でも検査します |
 
-Python から直接使うこともできます。
+Python から直接使うこともできます。`partition` と `mixed` の障害には、`faults=True` で作ったアカウントが要ります。
 
 ```python
 from kotoydb import LocalAccount
 from kotoydb.jepsen import check, format_report, run
 
-with LocalAccount("./jepsen-demo", regions=("tokyo", "osaka"), partitions=1, consistency="session") as account:
-    history = run(account, duration=20, nemesis="kill")
+with LocalAccount("./jepsen-demo", regions=("tokyo", "osaka"), partitions=1, consistency="session",
+                  auto_failover=2, faults=True) as account:
+    history = run(account, duration=20, nemesis="partition", interval=6)
 print(format_report(check(history, "session")))
 ```
 
@@ -42,6 +45,9 @@ print(format_report(check(history, "session")))
 | `kill` | ランダムな1プロセスを強制終了し、`--interval` 秒後に再起動する | そのプロセスがリーダーなら、同じリージョンの残り2台で再選挙します |
 | `pause` | ランダムな1プロセスを SIGSTOP で止め、SIGCONT で再開する | 応答しないだけで、プロセスは生きています。止まったリーダーは、再開後に自分が古いことに気づきます |
 | `region` | どのパーティションの書き込みリージョンでもない1リージョンの全プロセスを停止する | Strong の書き込みは時間切れ、Bounded は K 回で拒否されます。そのリージョンのクライアントは読めません |
+| `partition` | いまの書き込みリージョンと、ほかのリージョン・コントロールプレーンの間の通信を止める（`LocalAccount.isolate()`） | 書き込みリージョンはリースが切れると書き込みを止めます。`--auto-failover` があれば、ほかのリージョンへ自動フェイルオーバーし、戻った旧書き込みリージョンは届かなかった書き込みを取り消します |
+
+`mixed` は、障害のたびに4つからランダムに1つを選びます。
 
 ## 記録する履歴
 
@@ -54,53 +60,76 @@ print(format_report(check(history, "session")))
 | `info` | 起きたかどうか分からない | Strong の書き込みが、全リージョンの ack を待つ間に時間切れになった（書き込み自体は確定している可能性がある） |
 
 - **一意な値:** 書き込む値はすべて異なります（クライアント番号 × 100万 + 連番）。読んだ値から、どの書き込みかが分かります。
+- **位置:** `ok` の書き込みと読み取りは、LSN と epoch を記録します。
 - **障害:** 障害の開始・終了も、同じ履歴に記録します。
-- **終了時の読み取り:** 障害をすべて取り除いた後、全リージョンの全メンバー（3 × 3）が同じ LSN にそろうまで待ってから、それぞれの状態を読みます。
+- **終了時の読み取り:** 障害をすべて取り除いた後、全リージョンの全メンバー（3 × 3）が同じ epoch と LSN にそろうまで待ってから、それぞれの状態を読みます。
+- **フェイルオーバーの記録:** 最後に、各 epoch の開始 LSN（コントロールプレーンの出来事 `failover`・`resumed`）と、各リージョンが取り消した書き込み（`lost_writes()`）を記録します。
 
 ## 検査すること
 
 | 検査 | 確認すること | 必須のレベル |
 | --- | --- | --- |
-| `valid` | 読んだ値は、失敗していない書き込みの値である。読み取りの終了後に始まった書き込みの値ではない | 全レベル |
-| `prefix` | 読み取りが返した状態は、その LSN までの書き込みをすべて適用した状態と一致する | Consistent prefix 以上 |
-| `linearizable` | 開始前に終わったどの操作（どのリージョンでも）よりも、古い LSN を返さない | Strong |
-| `bounded` | 開始前に確定を返した最新の書き込みから、K 版より遅れていない | Bounded |
-| `session` | 同じクライアントが書いた LSN・読んだ LSN より古い状態を返さない | Session、Strong |
-| `monotonic` | 同じクライアントの読み取りが、前の読み取りより古くならない | Bounded、Session、Strong |
-| `convergence` | 修復後に全メンバーが同じ状態になり、確定を返した書き込みが1件も欠けていない | 全レベル |
+| `valid` | 読んだ値は、失敗していない書き込みの値である。読み取りの終了後に始まった書き込みの値ではない。1つの位置に2つの書き込みがなく、同じ書き込みが最終的な履歴に2回入っていない | 全レベル |
+| `prefix` | 読み取りが返した状態は、その位置までの書き込みをすべて適用した状態と一致する | Consistent prefix 以上 |
+| `linearizable` | 開始前に終わったどの操作（どのリージョンでも）の位置も、含んでいる | Strong |
+| `bounded` | 開始前に確定を返した書き込みから、K 版より遅れていない。フェイルオーバーが、K 版より前の確定済みの書き込みを取り消していない | Bounded |
+| `session` | 同じクライアントが書いた位置・読んだ位置を含んでいる | Session、Strong |
+| `monotonic` | 同じクライアントの読み取りが、前の読み取りの位置を含んでいる | Bounded、Session、Strong |
+| `convergence` | 修復後に全メンバーが同じ状態になり、確定を返した書き込みが（フェイルオーバーで取り消されたものを除いて）1件も欠けていない | 全レベル |
+| `lost` | フェイルオーバーで取り消された操作がない。確定を返した書き込みと、それを読んだ読み取りを数える | Strong |
 
 ### 版の順序が分かっていると検査が簡単になる
 
-Jepsen の線形化検査（Knossos など）は、操作の並べ方を探索する必要があります。操作が多いと、探索に時間がかかります。この実験では、すべてのアイテムを1つの論理パーティションに置きます。そのため、すべての書き込みに1本の列の LSN が振られ、書き込みの順序（版の順序）が最初から分かっています。読み取りも、どの LSN の状態を読んだかを返します。
+Jepsen の線形化検査（Knossos など）は、操作の並べ方を探索する必要があります。操作が多いと、探索に時間がかかります。この実験では、すべてのアイテムを1つの論理パーティションに置きます。そのため、すべての書き込みに1本の列の LSN が振られ、書き込みの順序（版の順序）が最初から分かっています。読み取りも、どの位置の状態を読んだかを返します。
 
-各検査は、読み取りが返した LSN を使って「この読み取りの LSN は、先に終わった操作の LSN 以上か」のように比べるだけで済みます。Jepsen の Elle が、リストへの追記で版の順序を復元するのと同じ発想です。
+各検査は、読み取りが返した位置を使って「この読み取りの位置は、先に終わった操作の位置を含むか」のように比べるだけで済みます。Jepsen の Elle が、リストへの追記で版の順序を復元するのと同じ発想です。
 
-- **結果が不明な書き込み（info）:** LSN が分からないまま扱います。どこかの読み取りがその値を返せば、そこで LSN が分かります。どの読み取りにも現れなかった書き込みは、`prefix` の検査から外します。現れていれば必ずその LSN で見えるはずなので、外しても誤検知は起きません。
+- **フェイルオーバーをまたぐ位置:** 強制フェイルオーバーの後は、取り消された LSN が新しい epoch で別の書き込みに使われます。そのため位置は (epoch, LSN) の組で表します。epoch e の履歴は、epoch e-1 の履歴の e の開始 LSN までと、その後に e で書いた分です。位置 p が位置 q を含むのは、q の LSN が p の LSN 以下で、かつ2つの epoch の履歴が q の LSN まで同じときです。
+- **取り消された位置:** 最後に全リージョンがそろった epoch の履歴に入っていない位置は、フェイルオーバーで取り消された位置です。
+- **結果が不明な書き込み（info）:** 位置が分からないまま扱います。どこかの読み取りがその値を返すか、取り消された記録にあれば、そこで位置が分かります。どこにも現れなかった書き込みは、`prefix` の検査から外します。現れていれば必ずその位置で見えるはずなので、外しても誤検知は起きません。
 - **時刻の比較:** すべてのプロセスが同じホストにあるので、操作の前後関係は、Python 側の単調時計で正しく比べられます。
+
+### 取り消しによる異常は分けて数える
+
+フェイルオーバーで書き込みが取り消されると、それを前提にした比較は崩れます。たとえば、tokyo のクライアントが書いた値が取り消されると、そのクライアントの次の読み取りには自分の書き込みが見えません（`session` の異常）。
+
+この種の異常は、各検査の違反ではなく `after loss` の列に数えます。損失そのものは `lost` が数えるので、同じ損失を何度も違反に数えないためです。
+
+- **数える条件:** 含んでいない位置がフェイルオーバーで取り消された位置で、読み取りが最終的な履歴の上の、そのフェイルオーバーの開始 LSN 以上にあるときです。このとき読み取りに欠けているのは、取り消された書き込みだけです。1つの取り消された位置は、それを含まない最初の読み取りで1回だけ数えます。
+- **違反として数える場合:** 読み取り自身が取り消された位置にあるとき（切り離された側で、後で取り消される履歴を読んだとき）と、開始 LSN より手前の古い状態を読んだときです。
+- **区別できないもの:** 開始 LSN ちょうどの状態を、フェイルオーバーの前に読んだ読み取りも、位置だけでは同じに見えるので `after loss` に数えます。
 
 ## 結果を読む
 
-最初に注入した障害の一覧、次に検査の表を出します。違反があれば、検査ごとに最大3件の例を続けて出します。
+最初に注入した障害の一覧、次にフェイルオーバーごとの損失、検査の表を出します。違反があれば、検査ごとに最大3件の例を続けて出します。
 
 ```text
-consistency=session valid=True operations={'ok': 1358, 'info': 1}
-| check | required | violations |
-| --- | --- | ---: |
-| valid | yes | 0 |
-| prefix | yes | 0 |
-| linearizable | no | 90 |
+consistency=session valid=True operations={'ok': 3063, 'fail': 5}
+failover to epoch 1 at LSN 169: 36 acknowledged writes undone, up to 36 versions back, over 0.719 s (-0.01 to +0.71 s from the cut)
+failover to epoch 2 at LSN 455: 40 acknowledged writes undone, up to 40 versions back, over 0.744 s (-0.01 to +0.73 s from the cut)
 ...
-  linearizable: {"message": "stale read: an operation that finished earlier saw a later LSN", "process": 2, "region": "virginia", "lsn": 13, "finished_before": 16, ...}
+| check | required | violations | after loss |
+| --- | --- | ---: | ---: |
+| valid | yes | 0 | 0 |
+| prefix | yes | 0 | 0 |
+| linearizable | no | 191 | 5 |
+| bounded | no | 0 | 0 |
+| session | yes | 0 | 9 |
+| monotonic | yes | 0 | 4 |
+| convergence | yes | 0 | 0 |
+| lost | no | 351 | 0 |
+  linearizable: {"message": "stale read: an operation that finished earlier saw a later position", "process": 1, "region": "osaka", "index": 57, "time": 1.486672, "after_loss": false, "epoch": 0, "lsn": 14, "missed": [0, 16]}
 ```
 
-- **`valid`:** `required` が `yes` の検査の違反が0件なら `True` です。
+- **`valid`:** `required` が `yes` の検査の違反が0件なら `True` です。`after loss` は合否に数えません。
 - **`operations`:** 操作の結果の件数です。`info` が多いときは、時間切れが多発しています。
+- **`failover to epoch …`:** フェイルオーバーごとに、新しい epoch の開始 LSN と、取り消された確定済みの書き込みの件数、開始 LSN から何版先まで取り消されたか、最初の書き込みの開始から最後の書き込みの確定までの秒数です。括弧内は、直前に書き込みリージョンを切り離した時刻からの秒数です。
 - **`required` が `no` の違反:** そのレベルが約束していない振る舞いです。たとえば Session では、他のクライアントが書いた値を古く読むこと（`linearizable` の違反）は正常です。
-- **違反の例:** `index` は履歴の何番目の記録か、`time` は開始からの秒数です。`--history` で保存した JSON Lines と突き合わせて、前後の操作と障害を確認できます。
+- **違反の例:** `index` は履歴の何番目の記録か、`time` は開始からの秒数、`missed` は含んでいなかった位置です。`--history` で保存した JSON Lines と突き合わせて、前後の操作と障害を確認できます。
 
 ## 制約
 
 - **1つの論理パーティションだけを検査します。** パーティションをまたぐ操作は、Cosmos DB と同じくトランザクションの対象外です。
 - **Bounded staleness の T（秒）は検査しません。** K（版の数）だけを検査します。
-- **ネットワーク分断と時計のずれは注入しません。** 分断は `KOTOY_FAULTS` で注入できますが（[ネットワーク分断の注入](../reference/cli.md#ネットワーク分断の注入)）、この検査の障害には入れていません。書き込みリージョンを切り離したときの振る舞いは、[分断のテスト](../../python/test_partition.py)で確かめています。
-- **フェイルオーバーは注入しません。** 書き込みリージョンの停止とフェイルオーバーで失われる書き込みの検査は、[ロードマップ](../roadmap.md#次にやること)にあります。
+- **分断は、書き込みリージョンの切り離しだけです。** 書き込みリージョン以外のリージョンの切り離し、コントロールプレーンだけの切り離し、片方向の分断は注入しません。時計のずれも注入しません。
+- **同時に起きる障害は1つです。** 前の障害を取り除いてから、次の障害を入れます。

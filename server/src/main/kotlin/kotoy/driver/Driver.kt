@@ -3,9 +3,12 @@ package kotoy.driver
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import kotoy.partition.GroupClient
+import kotoy.partition.SCAN_LIMIT
 import kotoy.partition.nowMs
 import kotoy.partition.stamp
+import kotoy.sql.PartitionReader
 import kotoy.sql.Query
+import kotoy.sql.QueryPager
 import kotoy.topology.*
 import java.io.IOException
 import java.util.UUID
@@ -78,8 +81,17 @@ internal class Driver(
     private val clients = HashMap<Pair<Int, String>, Pair<GroupSpec, GroupClient>>()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
 
-    /** Session token: the highest LSN this session wrote or read, per physical partition. */
-    private val token = HashMap<Int, Long>()
+    /**
+     * Where a session stands in one partition: the highest epoch and the highest LSN it wrote or read there.
+     * After a forced failover an LSN may name another write in another epoch, so a member serves a Session read
+     * only once it has reached both: a member still in an older epoch may hold writes the failover cut off.
+     */
+    private data class Seen(val epoch: Long, val lsn: Long) {
+        fun merge(other: Seen) = Seen(maxOf(epoch, other.epoch), maxOf(lsn, other.lsn))
+    }
+
+    /** Session token: per physical partition, where this session stands. */
+    private val token = HashMap<Int, Seen>()
 
     init {
         require(region in topology.regions) { "Unknown region $region" }
@@ -190,49 +202,67 @@ internal class Driver(
     }
 
     /**
-     * Waits until the write region's global LSN reaches [lsn], which means every region committed it.
-     * The status request waits in the write region until then (up to a second per request).
+     * Waits until the write region's global LSN reaches [lsn] of [epoch]'s history, which means every region
+     * committed it. The status request waits in the write region until then (up to a second per request).
      */
-    private fun awaitGlobal(partition: Int, lsn: Long) {
+    private fun awaitGlobal(partition: Int, lsn: Long, epoch: Long) {
         if (topology.replicaRegions(partition).isEmpty()) return
         val start = nowMs()
         try {
-            pollGlobal(partition, lsn)
+            pollGlobal(partition, lsn, epoch)
         } finally {
             tracing.get()?.add("wait", "what" to "global", "partition" to partition, "lsn" to lsn, "start" to start, "end" to nowMs())
         }
     }
 
-    private fun pollGlobal(partition: Int, lsn: Long) {
+    /**
+     * After a forced failover the write region counts LSNs in a later epoch, where the same LSN may be another
+     * write. Its global then confirms [lsn] only if the next epoch started at or after it; if it started before,
+     * the failover cut [lsn] off, and no region will ever confirm it.
+     */
+    private fun pollGlobal(partition: Int, lsn: Long, epoch: Long) {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(topology.strongTimeoutMs)
         val request = command("doc_status").put("min_global", lsn).put("wait_ms", 1000)
         while (true) {
             val writer = topology.writeRegion(partition)
-            val global = try {
-                readMember(partition, writer, home(writer), request).get("global").longValue()
+            val status = try {
+                readMember(partition, writer, home(writer), request)
             } catch (_: IOException) {
                 Thread.sleep(50)
-                -1L
+                null
             }
-            if (global >= lsn) return
+            if (status != null) {
+                val current = status.path("epoch").path("epoch").asLong()
+                val counts = current == epoch || (current == epoch + 1 && lsn <= status.path("epoch").path("start").asLong())
+                when {
+                    counts -> if (status.get("global").longValue() >= lsn) return
+                    current > epoch -> throw IllegalStateException(
+                        "LSN $lsn of epoch $epoch is not in the history of the write region (epoch $current): a failover cut it off")
+                    // The write region has yet to start this epoch: the topology will name the one that has.
+                    else -> Thread.sleep(50)
+                }
+            }
             check(System.nanoTime() < deadline) { "timeout: not every region has acknowledged LSN $lsn" }
         }
     }
 
     @Synchronized
-    private fun observe(partition: Int, lsn: Long) {
-        token.merge(partition, lsn, ::maxOf)
+    private fun observe(partition: Int, lsn: Long, epoch: Long) {
+        token.merge(partition, Seen(epoch, lsn), Seen::merge)
     }
 
     @Synchronized
-    private fun sessionToken(): Map<String, Long> = token.toSortedMap().mapKeys { it.key.toString() }
+    private fun sessionToken(): Map<String, Map<String, Long>> =
+        token.toSortedMap().entries.associate { (partition, seen) -> partition.toString() to mapOf("epoch" to seen.epoch, "lsn" to seen.lsn) }
 
     @Synchronized
     private fun mergeToken(values: JsonNode) {
-        for ((partition, lsn) in values.fields()) {
-            val index = partition.toInt()
-            require(index in topology.partitions.indices && lsn.canConvertToLong()) { "Invalid session token" }
-            token.merge(index, lsn.longValue(), ::maxOf)
+        for ((partition, seen) in values.fields()) {
+            val index = partition.toIntOrNull()
+            val epoch = seen.path("epoch")
+            require(index != null && index in topology.partitions.indices && seen.path("lsn").canConvertToLong() &&
+                (epoch.isMissingNode || epoch.canConvertToLong())) { "Invalid session token" }
+            token.merge(index, Seen(epoch.asLong(0), seen.path("lsn").longValue()), Seen::merge)
         }
     }
 
@@ -298,10 +328,10 @@ internal class Driver(
         if (status != "ok") return mapOf("status" to status, "results" to result.get("results"), "lag" to result.get("lag"))
         val lsn = result.get("lsn").longValue()
         val ts = result.get("ts").longValue()
-        if (topology.consistency == "strong") awaitGlobal(partition, lsn)
-        observe(partition, lsn)
+        if (topology.consistency == "strong") awaitGlobal(partition, lsn, result.path("epoch").asLong())
+        observe(partition, lsn, result.path("epoch").asLong())
         val items = ops.map { op -> op.doc?.let { json.readTree(stamp(json.writeValueAsString(it), lsn, ts)) } }
-        return mapOf("status" to "ok", "lsn" to lsn, "items" to items, "session" to sessionToken())
+        return mapOf("status" to "ok", "lsn" to lsn, "epoch" to result.path("epoch").asLong(), "items" to items, "session" to sessionToken())
     }
 
     // ---- reads ----
@@ -317,7 +347,7 @@ internal class Driver(
                 val local = submit(partition, region, request)
                 val lsn = local.get("lsn").longValue()
                 // Returning a version that some region lacks would let a later read elsewhere go back in time.
-                if (lsn > local.get("global").longValue()) awaitGlobal(partition, lsn)
+                if (lsn > local.get("global").longValue()) awaitGlobal(partition, lsn, local.path("epoch").asLong())
                 local
             }
             "bounded" -> submit(partition, region, request)
@@ -325,13 +355,14 @@ internal class Driver(
             "prefix" -> readMember(partition, region, preferred ?: home(region), request)
             else -> readMember(partition, region, preferred ?: topology.members(region).random(), request)
         }
-        observe(partition, reply.get("lsn").longValue())
+        observe(partition, reply.get("lsn").longValue(), reply.path("epoch").asLong())
         return reply
     }
 
     private fun sessionRead(partition: Int, request: ObjectNode): JsonNode {
-        val minimum = synchronized(this) { token[partition] ?: 0L }
-        val bounded = request.deepCopy().put("min_lsn", minimum)
+        val seen = synchronized(this) { token[partition] ?: Seen(0, 0) }
+        val minimum = seen.lsn
+        val bounded = request.deepCopy().put("min_lsn", minimum).put("min_epoch", seen.epoch)
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         while (System.nanoTime() < deadline) {
             for (target in readOrder(partition, region, home(region))) {
@@ -415,7 +446,8 @@ internal class Driver(
             val reply = read(partition, command("doc_read").put("key", itemKey(container, pk, cmd.string("id"))), level(cmd),
                 preferred(cmd))
             mapOf("item" to reply.path("items").elements().asSequence().firstOrNull()?.let { json.readTree(it.textValue()) },
-                "lsn" to reply.get("lsn").longValue(), "member" to reply.path("member").asInt(), "session" to sessionToken())
+                "lsn" to reply.get("lsn").longValue(), "epoch" to reply.path("epoch").asLong(), "member" to reply.path("member").asInt(),
+                "session" to sessionToken())
         }
         "read_partition" -> {
             val container = container(cmd)
@@ -424,7 +456,8 @@ internal class Driver(
             val reply = read(partition, command("doc_read").put("prefix", partitionPrefix(container, pk)), level(cmd),
                 preferred(cmd))
             mapOf("items" to reply.path("items").elements().asSequence().map { json.readTree(it.textValue()) }.toList(),
-                "lsn" to reply.get("lsn").longValue(), "member" to reply.path("member").asInt(), "session" to sessionToken())
+                "lsn" to reply.get("lsn").longValue(), "epoch" to reply.path("epoch").asLong(), "member" to reply.path("member").asInt(),
+                "session" to sessionToken())
         }
         "query" -> query(cmd)
         "session" -> sessionToken()
@@ -453,11 +486,16 @@ internal class Driver(
         return pairs.toMap()
     }
 
+    /** What one query page read from one partition, over all its requests. */
+    private class PartitionReads(var lsn: Long = 0, var member: Int = 0, var index: String? = null, var scanned: Long = 0, var requests: Int = 0)
+
     /**
-     * Runs a query like Cosmos DB: with a partition key, given or found as an equality in WHERE, only that
-     * logical partition is read; otherwise every physical partition is asked in parallel. Each partition
-     * returns the items that pass WHERE, read at the requested consistency; sorting, grouping, projection
-     * and paging happen here over the union.
+     * Runs one page of a query like Cosmos DB: with a partition key, given or found as an equality in WHERE,
+     * only that logical partition is read; otherwise every physical partition is. Each partition runs WHERE
+     * at the requested consistency and returns its first matches, its distinct rows or its partial
+     * aggregates ([kotoy.sql.PartitionScan]); [QueryPager] merges them and cuts the page. A partition reads at
+     * most [SCAN_LIMIT] items per request, so a large one answers over several requests, each at its own LSN.
+     * `max_item_count` bounds the rows of the page, and `continuation` from the previous page resumes after it.
      */
     private fun query(cmd: JsonNode): Map<String, Any?> {
         val container = container(cmd)
@@ -466,25 +504,48 @@ internal class Driver(
         val parameters = parameters(cmd.path("parameters"))
         val missing = query.parameterNames - parameters.keys
         require(missing.isEmpty()) { "No value for query parameter ${missing.first()}" }
+        val pageSize = cmd.get("max_item_count")?.takeUnless { it.isNull }?.let {
+            require(it.canConvertToInt() && it.intValue() > 0) { "Expected a positive max_item_count" }
+            it.intValue()
+        }
+        val continuation = cmd.get("continuation")?.takeUnless { it.isNull }?.textValue()
         val keyPath = topology.partitionKeyPath(container).removePrefix("/").split("/")
         val partitionKey = cmd.get("partition_key")?.takeUnless { it.isNull }?.textValue()
             ?: query.equality(keyPath, parameters)?.takeIf { it.isTextual }?.textValue()
         val targets = partitionKey?.let { listOf(route(container, it)) } ?: topology.partitions.indices.toList()
         if (partitionKey == null) note("route", "container" to container, "partitions" to targets)
-        val request = command("doc_read").put("query", text)
+        val base = command("doc_read").put("query", text).put("scan_limit", SCAN_LIMIT)
             .put("prefix", partitionKey?.let { partitionPrefix(container, it) } ?: containerPrefix(container))
-        request.set<JsonNode>("parameters", json.valueToTree(parameters))
-        query.partitionLimit?.let { request.put("limit", it) }
+        base.set<JsonNode>("parameters", json.valueToTree(parameters))
         val level = level(cmd)
         val preferred = preferred(cmd)
-        val replies = together(targets.map { partition -> { partition to read(partition, request, level, preferred) } })
-        val matched = replies.flatMap { (_, reply) -> reply.path("items").map { json.readTree(it.textValue()) } }
-        return mapOf("items" to query.finish(matched, parameters), "partitionKey" to partitionKey,
-            "partitions" to replies.associate { (partition, reply) -> partition.toString() to reply.path("lsn").asLong() },
-            "members" to replies.associate { (partition, reply) -> partition.toString() to reply.path("member").asInt() },
-            // Per partition: the indexed path that found the candidates (null: a scan), and how many items it read.
-            "indexes" to replies.associate { (partition, reply) -> partition.toString() to reply.path("index").textValue() },
-            "scanned" to replies.associate { (partition, reply) -> partition.toString() to reply.path("scanned").asInt() },
+        val reads = ConcurrentHashMap<Int, PartitionReads>()
+        val reader = object : PartitionReader {
+            override fun read(partition: Int, request: ObjectNode): JsonNode {
+                val reply = this@Driver.read(partition, base.deepCopy().setAll<ObjectNode>(request), level, preferred)
+                reply.get("error")?.let { throw IllegalArgumentException(it.textValue()) }
+                reads.getOrPut(partition) { PartitionReads() }.apply {
+                    lsn = maxOf(lsn, reply.path("lsn").asLong())
+                    member = reply.path("member").asInt()
+                    index = reply.path("index").textValue()
+                    scanned += reply.path("scanned").asLong()
+                    requests++
+                }
+                return reply
+            }
+
+            override fun <T> all(tasks: List<() -> T>): List<T> = together(tasks)
+        }
+        val scope = "$container\u0000${partitionKey ?: ""}\u0000${partitionKey != null}"
+        val page = QueryPager(query, parameters, pageSize, continuation, scope).page(targets, reader)
+        val asked = targets.filter(reads::containsKey).associate { it.toString() to reads.getValue(it) }
+        return mapOf("items" to page.rows, "continuation" to page.continuation, "partitionKey" to partitionKey,
+            "partitions" to asked.mapValues { it.value.lsn },
+            "members" to asked.mapValues { it.value.member },
+            // Per partition: the indexed path that found the candidates (null: a scan), the items it read, and in how many requests.
+            "indexes" to asked.mapValues { it.value.index },
+            "scanned" to asked.mapValues { it.value.scanned },
+            "requests" to asked.mapValues { it.value.requests },
             "session" to sessionToken())
     }
 

@@ -6,14 +6,16 @@ Every operation is recorded as an invoke event followed by ok, fail (it surely d
 verifies the guarantees of the consistency level.
 
 All items share one logical partition, so every write has an LSN from one sequence: the version order is
-known, and the checks are direct comparisons instead of a search for a linearization.
+known, and the checks are direct comparisons instead of a search for a linearization. A forced failover
+starts a new epoch at the LSN the new write region has, so after one an LSN may name two writes: every
+position is therefore an (epoch, LSN) pair, and the epochs' start LSNs tell which history it belongs to.
 
-    with LocalAccount(directory, regions=("tokyo", "osaka"), consistency="strong") as account:
-        history = run(account, duration=20, nemesis="kill")
+    with LocalAccount(directory, regions=("tokyo", "osaka"), consistency="strong", faults=True) as account:
+        history = run(account, duration=20, nemesis="partition")
     report = check(history, "strong")
     print(format_report(report))
 """
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from collections import Counter, defaultdict
 import json
 import random
@@ -23,17 +25,18 @@ import time
 from .client import LEVELS, KotoyError, WriteRejectedError
 
 PARTITION_KEY = "jepsen"
-NEMESES = ("none", "kill", "pause", "region", "mixed")
+NEMESES = ("none", "kill", "pause", "region", "partition", "mixed")
+MIXED = ("kill", "pause", "region", "partition")
 
 # Which checks each level must pass. The others are still reported, for comparison.
 REQUIRED = {
-    "strong": {"valid", "prefix", "linearizable", "session", "monotonic", "convergence"},
+    "strong": {"valid", "prefix", "linearizable", "session", "monotonic", "convergence", "lost"},
     "bounded": {"valid", "prefix", "bounded", "monotonic", "convergence"},
     "session": {"valid", "prefix", "session", "monotonic", "convergence"},
     "prefix": {"valid", "prefix", "convergence"},
     "eventual": {"valid", "convergence"},
 }
-CHECKS = ("valid", "prefix", "linearizable", "bounded", "session", "monotonic", "convergence")
+CHECKS = ("valid", "prefix", "linearizable", "bounded", "session", "monotonic", "convergence", "lost")
 
 
 # ---- recording ----
@@ -70,7 +73,12 @@ def _item(key, value):
     return {"id": key, "customerId": PARTITION_KEY, "v": value}
 
 
+def _items(items):
+    return {item["id"]: [item["v"], item["_lsn"]] for item in items}
+
+
 def _worker(client, history, process, region, keys, deadline, rng):
+    orders = client.container("orders")
     counter = 0
     while time.monotonic() < deadline:
         key = rng.choice(keys)
@@ -80,9 +88,9 @@ def _worker(client, history, process, region, keys, deadline, rng):
             value = process * 1_000_000 + counter
             history.add(process=process, region=region, type="invoke", f="write", key=key, value=value)
             try:
-                item = client.container("orders").upsert_item(_item(key, value))
+                result = orders._write("upsert", doc=_item(key, value))
                 history.add(process=process, region=region, type="ok", f="write", key=key, value=value,
-                            lsn=item["_lsn"])
+                            lsn=result["lsn"], epoch=result["epoch"])
             except WriteRejectedError as error:
                 # The write region rejected it: nothing was written.
                 history.add(process=process, region=region, type="fail", f="write", key=key, value=value,
@@ -102,7 +110,7 @@ def _worker(client, history, process, region, keys, deadline, rng):
                     reply = client._call("read_partition", container="orders", partition_key=PARTITION_KEY)
                     items = reply["items"]
                 history.add(process=process, region=region, type="ok", f=f, key=key if f == "read" else None,
-                            lsn=reply["lsn"], items={item["id"]: [item["v"], item["_lsn"]] for item in items})
+                            lsn=reply["lsn"], epoch=reply["epoch"], items=_items(items))
             except KotoyError as error:
                 # A read changes nothing, so a failed read is simply a failure.
                 history.add(process=process, region=region, type="fail", f=f, key=key if f == "read" else None,
@@ -115,6 +123,8 @@ class Nemesis:
     def __init__(self, account, history, kind, interval, rng):
         if kind not in NEMESES:
             raise ValueError(f"nemesis must be one of {NEMESES}")
+        if kind in ("partition", "mixed") and getattr(account, "faults", None) is None:
+            raise ValueError(f"nemesis {kind} cuts the network: create the LocalAccount with faults=True")
         self.account, self.history, self.kind, self.interval, self.rng = account, history, kind, interval, rng
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -125,6 +135,16 @@ class Nemesis:
 
     def _fault(self, kind):
         regions = self.account.regions
+        if kind == "partition":
+            # The write region, cut off from the other regions and the control plane: the case failovers are for.
+            region = self.account.write_region()
+            self._record("isolate", region)
+            self.account.isolate(region)
+
+            def undo():
+                self.account.heal()
+                self._record("heal", region)
+            return undo
         if kind == "region":
             writers = {self.account.write_region(p) for p in range(len(self.account.spec["partitions"]))}
             region = self.rng.choice([r for r in regions if r not in writers] or regions)
@@ -156,7 +176,7 @@ class Nemesis:
 
     def _loop(self):
         while not self._stop.wait(self.interval):
-            kind = self.rng.choice(("kill", "pause", "region")) if self.kind == "mixed" else self.kind
+            kind = self.rng.choice(MIXED) if self.kind == "mixed" else self.kind
             self._undo = self._fault(kind)
             if self._stop.wait(self.interval):
                 break
@@ -181,12 +201,14 @@ def run(account, *, duration=20.0, nemesis="none", interval=3.0, clients_per_reg
     """Runs workers in every region for `duration` seconds under the nemesis, heals, and reads the end state.
 
     The account's topology decides the consistency level. Every item lives in one logical partition, so the
-    account must have exactly one physical partition. Returns the History.
+    account must have exactly one physical partition. The partition nemesis needs LocalAccount(faults=True).
+    Returns the History.
     """
     if len(account.spec["partitions"]) != 1:
         raise ValueError("run the Jepsen workload on an account with partitions=1")
     rng = random.Random(seed)
     history = History()
+    faults = Nemesis(account, history, nemesis, interval, rng)
     names = [f"k{i}" for i in range(keys)]
     clients = []
     try:
@@ -197,12 +219,13 @@ def run(account, *, duration=20.0, nemesis="none", interval=3.0, clients_per_reg
         workers = [threading.Thread(target=_worker, daemon=True, args=(
             client, history, process, region, names, deadline, random.Random(rng.random())))
             for process, (region, client) in enumerate(clients)]
-        with Nemesis(account, history, nemesis, interval, rng):
+        with faults:
             for worker in workers:
                 worker.start()
             for worker in workers:
                 worker.join()
         _final_reads(account, history, converge_timeout)
+        _final_records(account, history)
     finally:
         for _, client in clients:
             client.__exit__(None, None, None)
@@ -223,8 +246,8 @@ def _final_reads(account, history, timeout):
             replies = {(region, member): client._call("read_partition", container="orders", member=member,
                                                       partition_key=PARTITION_KEY, consistency="eventual")
                        for region, client in clients.items() for member in (1, 2, 3)}
-            lsns = {reply["lsn"] for reply in replies.values()}
-            if len(lsns) == 1 or time.monotonic() > deadline:
+            positions = {(reply["epoch"], reply["lsn"]) for reply in replies.values()}
+            if len(positions) == 1 or time.monotonic() > deadline:
                 break
             time.sleep(0.2)
     finally:
@@ -232,7 +255,21 @@ def _final_reads(account, history, timeout):
             client.__exit__(None, None, None)
     for (region, member), reply in replies.items():
         history.add(process="final", region=region, member=member, type="ok", f="read_all", lsn=reply["lsn"],
-                    items={item["id"]: [item["v"], item["_lsn"]] for item in reply["items"]})
+                    epoch=reply["epoch"], items=_items(reply["items"]))
+
+
+def _final_records(account, history):
+    """Records where each epoch started, and every write a failover undid, as the account reports them."""
+    starts = {}
+    for event in account.events():
+        if event.get("kind") in ("failover", "resumed") and event.get("start") is not None:
+            starts[str(event["epoch"])] = event["start"]
+    history.add(process="final", type="info", f="epochs", value=starts)
+    for region in account.regions:
+        entries = [dict(lsn=entry["lsn"], epoch=entry["epoch"], undone_in=entry["undoneInEpoch"],
+                        writes={w["id"]: w["doc"]["v"] if w["doc"] else None for w in entry["writes"]})
+                   for entry in account.lost_writes(0, region)]
+        history.add(process="final", region=region, type="info", f="lost", value=entries)
 
 
 # ---- checking ----
@@ -243,7 +280,7 @@ def _operations(events):
     for event in events:
         process = event.get("process")
         if process in ("nemesis", "final"):
-            if process == "final" and event["type"] == "ok":
+            if process == "final" and event["type"] == "ok" and event["f"] == "read_all":
                 operations.append(dict(event, invoke=event["time"], complete=event["time"], final=True))
             continue
         if event["type"] == "invoke":
@@ -257,163 +294,322 @@ def _operations(events):
     return operations
 
 
+class Histories:
+    """The histories a run went through. Epoch e continues epoch e-1's history up to its start LSN, then writes
+    its own; whatever e-1 had wrote above that start is a branch that a failover cut off."""
+
+    def __init__(self, starts):
+        self.starts = {int(epoch): start for epoch, start in starts.items()}
+
+    def start(self, epoch):
+        if epoch not in self.starts:
+            raise KeyError(f"no start LSN recorded for epoch {epoch}")
+        return self.starts[epoch]
+
+    def agree(self, a, b):
+        """The LSN up to which the histories of epochs a and b are the same."""
+        if a == b:
+            return float("inf")
+        return min(self.start(epoch) for epoch in range(min(a, b) + 1, max(a, b) + 1))
+
+    def writer(self, epoch, lsn):
+        """The epoch that wrote LSN `lsn` of epoch `epoch`'s history."""
+        while epoch > 0 and lsn <= self.start(epoch):
+            epoch -= 1
+        return epoch
+
+    def covers(self, p, q):
+        """Whether the state at position p (epoch, LSN) holds everything the state at q holds."""
+        return q[1] <= p[1] and q[1] <= self.agree(p[0], q[0])
+
+    def undoer(self, position, last):
+        """The epoch whose failover cut position off on the way to epoch `last`'s history, or None if it is part of it."""
+        epoch, lsn = position
+        return next((later for later in range(epoch + 1, last + 1) if lsn > self.start(later)), None)
+
+
 class Checker:
     def __init__(self, history, consistency, bound_versions=None):
         if consistency not in LEVELS:
             raise ValueError(f"consistency must be one of {LEVELS}")
         self.consistency = consistency
         self.bound_versions = bound_versions
+        self.events = history.events
         self.ops = _operations(history.events)
+        for op in self.ops:
+            if op["type"] == "ok" and op["f"] in ("write", "read", "read_all"):
+                op["epoch"] = op.get("epoch", 0)
+                op["position"] = (op["epoch"], op["lsn"])
         self.anomalies = defaultdict(list)
         self.writes = {op["value"]: op for op in self.ops if op["f"] == "write"}
         self.reads = [op for op in self.ops if op["f"] in ("read", "read_all") and op["type"] == "ok"]
+        self.finals = [op for op in self.reads if op.get("final")]
         self.keys = sorted({op["key"] for op in self.ops if op.get("key")} |
                            {key for op in self.reads for key in op["items"]})
+        records = [e for e in history.events if e.get("process") == "final" and e["type"] == "info"]
+        self.histories = Histories(next((e["value"] for e in records if e["f"] == "epochs"), {}))
+        self.undone = [(e["region"], entry) for e in records if e["f"] == "lost" for entry in e["value"]]
+        # The epoch whose history every region ends with.
+        self.last = max((op["epoch"] for op in self.finals), default=max(self.histories.starts, default=0))
 
-    def flag(self, check, op, message, **detail):
+    def flag(self, check, op, message, after_loss=False, **detail):
         self.anomalies[check].append(dict(message=message, process=op.get("process"), region=op.get("region"),
-                                          index=op.get("index"), time=op.get("time"), **detail))
+                                          index=op.get("index"), time=op.get("time"), after_loss=after_loss, **detail))
+
+    def lost(self, position):
+        """Whether a failover undid the state at this position: it is not part of the history every region ends with."""
+        return position[1] > self.histories.agree(position[0], self.last)
+
+    def after_loss(self, op, missed):
+        """Whether op misses position `missed` only because a failover undid it: op is on the history every region
+        ends with, at or past the point where that history parted from `missed`, so all it lacks is what the
+        failover undid. A read on a cut-off branch, or one behind the parting point, is judged as any other. (A read
+        at the parting point before the failover looks the same, and counts here too.)"""
+        epoch, lsn = op["position"]
+        return (self.lost(missed) and not self.lost(op["position"])
+                and lsn >= self.histories.agree(missed[0], self.last))
+
+    def _refer(self, references, position):
+        """Adds position to references: the highest LSN per epoch, apart for the positions a failover undid."""
+        key = (position[0], self.lost(position))
+        references[key] = max(references.get(key, 0), position[1])
+
+    def _uncovered(self, check, op, references, message):
+        """Flags op if its position misses one of the references. A reference missed because a failover undid it
+        is dropped once flagged, so that one loss counts once instead of once for every later read."""
+        missed = {key: (key[0], lsn) for key, lsn in references.items()
+                  if not self.histories.covers(op["position"], (key[0], lsn))}
+        lost = {key for key, position in missed.items() if self.after_loss(op, position)}
+        for key in lost:
+            del references[key]
+        genuine = [position for key, position in missed.items() if key not in lost]
+        if missed:
+            first = (genuine or list(missed.values()))[0]
+            self.flag(check, op, message, after_loss=not genuine, epoch=op["epoch"], lsn=op["lsn"], missed=list(first))
 
     def _validate(self):
-        """Every value read was written by an attempt that did not fail, with the LSN it was given."""
-        self.lsn = {}
+        """Every value read was written by an attempt that did not fail, at one place of one history."""
+        # (writing epoch, LSN) -> value: the writes the history knows, from acknowledgements, reads and undo records.
+        self.entries = {}
+
+        def learn(op, place, value, key, source):
+            known = self.entries.setdefault(place, (value, key))
+            if known != (value, key):
+                self.flag("valid", op, "two writes at one place of the history", place=list(place),
+                          values=[known[0], value], source=source)
+
         for value, op in self.writes.items():
             if op["type"] == "ok":
-                self.lsn[value] = op["lsn"]
+                learn(op, (op["epoch"], op["lsn"]), value, op["key"], "write")
         for op in self.reads:
             for key, (value, version) in op["items"].items():
                 write = self.writes.get(value)
                 if write is None or write["key"] != key:
                     self.flag("valid", op, "read a value nobody wrote", key=key, value=value)
-                elif write["type"] == "fail":
+                    continue
+                if write["type"] == "fail":
                     self.flag("valid", op, "read the value of a failed write", key=key, value=value)
-                elif self.lsn.setdefault(value, version) != version:
-                    self.flag("valid", op, "the same write has two LSNs", key=key, value=value,
-                              lsns=[self.lsn[value], version])
                 elif op.get("complete") is not None and write["invoke"] > op["complete"]:
                     self.flag("valid", op, "read a write that started after the read ended", key=key, value=value)
-        # Per key, the LSNs of the writes known to have happened, in order.
+                learn(op, (self.histories.writer(op["epoch"], version), version), value, key, "read")
+        for region, entry in self.undone:
+            for key, value in entry["writes"].items():
+                write = self.writes.get(value)
+                record = dict(process="final", region=region)
+                if write is None or write["key"] != key or write["type"] == "fail":
+                    self.flag("valid", record, "a failover undid a write that never succeeded", key=key, value=value,
+                              lsn=entry["lsn"])
+                    continue
+                learn(record, (entry["epoch"], entry["lsn"]), value, key, "undone")
+        # A value at two places is a write retried after a failover: only one of them may remain.
+        places = defaultdict(list)
+        for place, (value, _) in self.entries.items():
+            if not self.lost(place):
+                places[value].append(place)
+        for value, kept in places.items():
+            if len(kept) > 1:
+                self.flag("valid", self.writes[value], "a write applied twice", value=value, places=sorted(kept))
+        # Per key, the writes known to have happened, by LSN.
         self.versions = defaultdict(list)
-        for value, lsn in self.lsn.items():
-            self.versions[self.writes[value]["key"]].append(lsn)
-        for lsns in self.versions.values():
-            lsns.sort()
+        for (epoch, lsn), (value, key) in self.entries.items():
+            self.versions[key].append((lsn, epoch, value))
+        for writes in self.versions.values():
+            writes.sort()
 
-    def _expected(self, key, lsn):
-        """The version of key in the state after LSN `lsn`: the last known write to it at or below."""
-        lsns = self.versions.get(key, [])
-        position = bisect_right(lsns, lsn)
-        return lsns[position - 1] if position else None
+    def _expected(self, key, position):
+        """The value of key in the state at position: the last known write to it in that position's history."""
+        epoch, lsn = position
+        writes = self.versions.get(key, [])
+        for index in range(bisect_right(writes, (lsn, float("inf"))) - 1, -1, -1):
+            version, writer, value = writes[index]
+            if self.histories.writer(epoch, version) == writer:
+                return value
+        return None
 
     def _prefix(self):
-        """Each read shows exactly the state after the LSN it reports: no gaps, nothing from later."""
+        """Each read shows exactly the state after the position it reports: no gaps, nothing from later."""
         for op in self.reads:
             for key in ([op["key"]] if op["f"] == "read" else self.keys):
-                observed = op["items"].get(key, [None, None])[1]
-                expected = self._expected(key, op["lsn"])
+                observed = op["items"].get(key, [None, None])[0]
+                expected = self._expected(key, op["position"])
                 if observed != expected:
-                    self.flag("prefix", op, "the read is not the state after its LSN", key=key, lsn=op["lsn"],
-                              observed=observed, expected=expected)
+                    self.flag("prefix", op, "the read is not the state after its position", key=key,
+                              epoch=op["epoch"], lsn=op["lsn"], observed=observed, expected=expected)
 
     def _realtime(self):
         """Linearizability with a known version order: a read reflects every write and read that finished
         before it started."""
-        finished = sorted((op["complete"], op["lsn"]) for op in self.ops
-                          if op["type"] == "ok" and not op.get("final") and op["f"] in ("write", "read", "read_all"))
-        times = [t for t, _ in finished]
-        highest, running = [], 0
-        for _, lsn in finished:
-            running = max(running, lsn)
-            highest.append(running)
-        self.highest_before = lambda t: highest[bisect_left(times, t) - 1] if bisect_left(times, t) else 0
-        for op in self.reads:
-            if op.get("final"):
-                continue
-            before = self.highest_before(op["invoke"])
-            if op["lsn"] < before:
-                self.flag("linearizable", op, "stale read: an operation that finished earlier saw a later LSN",
-                          lsn=op["lsn"], finished_before=before)
+        finished = sorted((op for op in self.ops if op["type"] == "ok" and not op.get("final")
+                           and op["f"] in ("write", "read", "read_all")), key=lambda op: op["complete"])
+        highest, position = {}, 0
+        for op in sorted((op for op in self.reads if not op.get("final")), key=lambda op: op["invoke"]):
+            while position < len(finished) and finished[position]["complete"] < op["invoke"]:
+                self._refer(highest, finished[position]["position"])
+                position += 1
+            self._uncovered("linearizable", op, highest,
+                            "stale read: an operation that finished earlier saw a later position")
 
     def _bounded(self):
         if self.bound_versions is None:
             return
-        writes = sorted((op["complete"], op["lsn"]) for op in self.ops if op["f"] == "write" and op["type"] == "ok")
-        times = [t for t, _ in writes]
-        highest, running = [], 0
-        for _, lsn in writes:
-            running = max(running, lsn)
-            highest.append(running)
-        for op in self.reads:
-            if op.get("final"):
-                continue
-            position = bisect_left(times, op["invoke"])
-            head = highest[position - 1] if position else 0
-            if head - op["lsn"] > self.bound_versions:
-                self.flag("bounded", op, "the read lags more versions than the bound", lsn=op["lsn"],
-                          acknowledged=head, bound=self.bound_versions)
+        acknowledged = sorted((op for op in self.ops if op["f"] == "write" and op["type"] == "ok"),
+                              key=lambda op: op["complete"])
+        highest, position = {}, 0
+        for op in sorted((op for op in self.reads if not op.get("final")), key=lambda op: op["invoke"]):
+            while position < len(acknowledged) and acknowledged[position]["complete"] < op["invoke"]:
+                self._refer(highest, acknowledged[position]["position"])
+                position += 1
+            for key, lsn in list(highest.items()):
+                # The versions of that history the read lacks.
+                lag = lsn - min(op["lsn"], self.histories.agree(op["epoch"], key[0]))
+                if lag > self.bound_versions:
+                    after_loss = self.after_loss(op, (key[0], lsn))
+                    self.flag("bounded", op, "the read lags more versions than the bound", epoch=op["epoch"],
+                              lsn=op["lsn"], acknowledged=[key[0], lsn], bound=self.bound_versions, after_loss=after_loss)
+                    if after_loss:
+                        del highest[key]
+                    break
+        # A failover may undo only writes the other regions were within the bound of.
+        for op in acknowledged:
+            undoer = self.histories.undoer(op["position"], self.last)
+            if undoer is not None:
+                undone = op["lsn"] - self.histories.start(undoer)
+                if undone > self.bound_versions:
+                    self.flag("bounded", op, "a failover undid an acknowledged write more versions back than the bound",
+                              epoch=op["epoch"], lsn=op["lsn"], versions=undone, bound=self.bound_versions)
 
     def _sessions(self):
-        """Per client: reads never go below what it wrote (session) or read before (monotonic)."""
-        seen, last_read = {}, {}
+        """Per client: reads never miss what it wrote (session) or read before (monotonic)."""
+        seen, last_read = defaultdict(dict), {}
         for op in sorted((op for op in self.ops if not op.get("final")), key=lambda op: op["index"]):
             process = op["process"]
             if op["type"] != "ok":
                 continue
-            if op["f"] == "write":
-                seen[process] = max(seen.get(process, 0), op["lsn"])
-                continue
-            if op["lsn"] < seen.get(process, 0):
-                self.flag("session", op, "the session read below an LSN it had written or read",
-                          lsn=op["lsn"], session=seen[process])
-            if op["lsn"] < last_read.get(process, 0):
-                self.flag("monotonic", op, "the read went back in time for this client", lsn=op["lsn"],
-                          previous=last_read[process])
-            seen[process] = max(seen.get(process, 0), op["lsn"])
-            last_read[process] = op["lsn"]
+            if op["f"] != "write":
+                self._uncovered("session", op, seen[process], "the session read missed a position it had written or read")
+                if process in last_read:
+                    previous = {}
+                    self._refer(previous, last_read[process])
+                    self._uncovered("monotonic", op, previous, "the read went back in time for this client")
+                last_read[process] = op["position"]
+            self._refer(seen[process], op["position"])
 
     def _convergence(self):
-        """After healing, every member of every region holds the same state, and no acknowledged write is lost."""
-        finals = [op for op in self.reads if op.get("final")]
-        if not finals:
+        """After healing, every member of every region holds the same state, and no acknowledged write is missing
+        (except those a failover undid, which `lost` counts)."""
+        if not self.finals:
             return
-        states = Counter(json.dumps([op["lsn"], sorted(op["items"].items())]) for op in finals)
+        states = Counter(json.dumps([op["epoch"], op["lsn"], sorted(op["items"].items())]) for op in self.finals)
         if len(states) > 1:
-            for op in finals:
+            for op in self.finals:
                 self.flag("convergence", op, "members disagree after healing", member=op.get("member"),
-                          lsn=op["lsn"])
-        end = max(op["lsn"] for op in finals)
+                          epoch=op["epoch"], lsn=op["lsn"])
+        end = max(op["position"] for op in self.finals)
         for value, op in self.writes.items():
-            if op["type"] == "ok" and op["lsn"] > end:
-                self.flag("convergence", op, "an acknowledged write is missing at the end", value=value, lsn=op["lsn"])
+            if op["type"] == "ok" and not self.lost(op["position"]) and not self.histories.covers(end, op["position"]):
+                self.flag("convergence", op, "an acknowledged write is missing at the end", value=value,
+                          epoch=op["epoch"], lsn=op["lsn"])
+
+    def _lost(self):
+        """Operations whose result a failover undid: acknowledged writes, and reads of state that included them."""
+        for op in self.ops:
+            if op["type"] != "ok" or op.get("final") or not self.lost(op["position"]):
+                continue
+            if op["f"] == "write":
+                self.flag("lost", op, "a failover undid an acknowledged write", value=op["value"], epoch=op["epoch"],
+                          lsn=op["lsn"])
+            else:
+                self.flag("lost", op, "the read saw writes that a failover undid", epoch=op["epoch"], lsn=op["lsn"])
+
+    def failovers(self):
+        """What each failover cost: the acknowledged writes it undid, how many versions back, and over how long."""
+        cuts = [event["time"] for event in self.events if event.get("process") == "nemesis" and event["f"] == "isolate"]
+        undone = defaultdict(list)
+        for op in self.ops:
+            if op["f"] == "write" and op["type"] == "ok":
+                undoer = self.histories.undoer(op["position"], self.last)
+                if undoer is not None:
+                    undone[undoer].append(op)
+        summary = []
+        for epoch in sorted(self.histories.starts):
+            start = self.histories.start(epoch)
+            entry = dict(epoch=epoch, start=start, writes=len(undone[epoch]))
+            if undone[epoch]:
+                first = min(op["invoke"] for op in undone[epoch])
+                last = max(op["complete"] for op in undone[epoch])
+                cut = max((t for t in cuts if t <= last), default=None)
+                entry.update(versions=max(op["lsn"] for op in undone[epoch]) - start, seconds=round(last - first, 3),
+                             since_cut=None if cut is None else [round(first - cut, 3), round(last - cut, 3)])
+            summary.append(entry)
+        return summary
 
     def check(self):
-        self._validate()
+        try:
+            self._validate()
+        except KeyError as error:
+            raise ValueError(f"the history lacks epoch start LSNs: {error}") from None
         self._prefix()
         self._realtime()
         self._bounded()
         self._sessions()
         self._convergence()
+        self._lost()
         required = REQUIRED[self.consistency] - ({"bounded"} if self.bound_versions is None else set())
+
+        def counted(name, after_loss):
+            return [a for a in self.anomalies[name] if a["after_loss"] == after_loss]
         outcomes = Counter(op["type"] for op in self.ops if op["f"] in ("write", "read", "read_all") and not op.get("final"))
         return dict(
             consistency=self.consistency,
-            valid=not any(self.anomalies[name] for name in required),
+            valid=not any(counted(name, False) for name in required),
             operations=dict(outcomes),
-            checks={name: dict(required=name in required, violations=len(self.anomalies[name]),
-                               examples=self.anomalies[name][:3]) for name in CHECKS},
+            failovers=self.failovers(),
+            checks={name: dict(required=name in required, violations=len(counted(name, False)),
+                               after_loss=len(counted(name, True)), examples=counted(name, False)[:3])
+                    for name in CHECKS},
         )
 
 
 def check(history, consistency, *, bound_versions=None):
-    """Checks a history against the guarantees of `consistency`. bound_versions is K for bounded staleness."""
+    """Checks a history against the guarantees of `consistency`. bound_versions is K for bounded staleness.
+
+    An anomaly that only misses a state a failover undid counts as after_loss, not as a violation of its check:
+    the `lost` check counts the loss itself."""
     return Checker(history, consistency, bound_versions).check()
 
 
 def format_report(report):
-    lines = [f"consistency={report['consistency']} valid={report['valid']} operations={report['operations']}",
-             "| check | required | violations |", "| --- | --- | ---: |"]
+    lines = [f"consistency={report['consistency']} valid={report['valid']} operations={report['operations']}"]
+    for failover in report["failovers"]:
+        line = f"failover to epoch {failover['epoch']} at LSN {failover['start']}: {failover['writes']} acknowledged writes undone"
+        if failover["writes"]:
+            line += f", up to {failover['versions']} versions back, over {failover['seconds']} s"
+            if failover["since_cut"]:
+                line += " ({:+.2f} to {:+.2f} s from the cut)".format(*failover["since_cut"])
+        lines.append(line)
+    lines += ["| check | required | violations | after loss |", "| --- | --- | ---: | ---: |"]
     for name, result in report["checks"].items():
-        lines.append(f"| {name} | {'yes' if result['required'] else 'no'} | {result['violations']} |")
+        lines.append(f"| {name} | {'yes' if result['required'] else 'no'} | {result['violations']} | {result['after_loss']} |")
     for name, result in report["checks"].items():
         for example in result["examples"]:
             lines.append(f"  {name}: {json.dumps(example)}")

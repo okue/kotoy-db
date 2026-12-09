@@ -198,7 +198,8 @@ class PartitionTest(unittest.TestCase):
             # Nothing was decided: the next leader lifts the fence and tokyo writes again, in the same epoch.
             self.assertEqual(tokyo.container("orders").upsert_item({"id": "after", "customerId": "c1"})["id"], "after")
             self.assertEqual((account.write_region(0), account.epoch(0)), ("tokyo", 0))
-            self.assertIn("unfenced", [e["kind"] for e in account.events()])
+            # The leader records the event after it lifts the fence, so tokyo may write before the event shows.
+            wait_until(lambda: "unfenced" in [e["kind"] for e in account.events()], message="the unfenced event")
             moving.join(timeout=60)
 
 

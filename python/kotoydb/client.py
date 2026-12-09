@@ -86,11 +86,13 @@ class Client:
 
     topology is the account's control plane URL (http://HOST:PORT/), whose API the driver follows, or the path
     of its topology.json on this machine. token is the control plane's API token; by default KOTOY_TOKEN.
+    environment adds variables to the driver process's environment, such as KOTOY_FAULTS.
     """
 
-    def __init__(self, topology, region, *, member=None, token=None, executable=None):
+    def __init__(self, topology, region, *, member=None, token=None, executable=None, environment=None):
         self._command = [_binary(executable), "driver", str(topology), region] + ([str(member)] if member else [])
-        self._env = {**os.environ, "KOTOY_TOKEN": token} if token else None
+        extra = {**(environment or {}), **({"KOTOY_TOKEN": token} if token else {})}
+        self._env = {**os.environ, **extra} if extra else None
         self.region = region
         self._connection = None
         self._lock = RLock()
@@ -127,7 +129,8 @@ class Client:
 
     @property
     def session_token(self):
-        """The highest LSN seen per partition. Pass it to another client to continue the session."""
+        """Per partition, the highest epoch and LSN seen: {"0": {"epoch": 0, "lsn": 42}}. Pass it to another
+        client to continue the session."""
         return self._call("session")
 
     @session_token.setter
@@ -177,17 +180,37 @@ class Container:
         return self._client._call("read_partition", container=self.name, partition_key=partition_key,
                                   consistency=consistency)["items"]
 
-    def query_items(self, query, *, parameters=None, partition_key=None, consistency=None):
+    def query_items(self, query, *, parameters=None, partition_key=None, consistency=None, max_item_count=None):
         """Run a Cosmos DB style query, such as SELECT * FROM c WHERE c.total > @min ORDER BY c.total.
 
         parameters is a list of {"name": "@min", "value": 10}, as in the Azure SDK, or a dict {"@min": 10}.
         Without partition_key, and without an equality on the partition key in WHERE, every physical
-        partition is asked.
+        partition is asked. Returns every row; with max_item_count, they are fetched in pages of that
+        size, one request each (see query_pages).
+        """
+        return [row for page in self.query_pages(query, parameters=parameters, partition_key=partition_key,
+                                                 consistency=consistency, max_item_count=max_item_count)
+                for row in page]
+
+    def query_pages(self, query, *, max_item_count=None, continuation=None, parameters=None, partition_key=None,
+                    consistency=None):
+        """Yield the rows of a query a page at a time, each at most max_item_count rows (None: one page).
+
+        Each page is a list with a continuation attribute: pass it as continuation to resume after that
+        page, later or from another client. It is None on the last page. A page can hold fewer rows than
+        max_item_count, even none, while a continuation follows.
         """
         if isinstance(parameters, dict):
             parameters = [dict(name=name, value=value) for name, value in parameters.items()]
-        return self._client._call("query", container=self.name, query=query, parameters=parameters or [],
-                                  partition_key=partition_key, consistency=consistency)["items"]
+        while True:
+            reply = self._client._call("query", container=self.name, query=query, parameters=parameters or [],
+                                       partition_key=partition_key, consistency=consistency,
+                                       max_item_count=max_item_count, continuation=continuation)
+            page = QueryPage(reply["items"], reply["continuation"])
+            yield page
+            continuation = page.continuation
+            if continuation is None:
+                return
 
     @contextmanager
     def batch(self, partition_key, *, request_id=None):
@@ -196,6 +219,14 @@ class Container:
         yield batch
         result = self._write("batch", request_id, partition_key=partition_key, ops=batch._ops)
         batch.items, batch.lsn = result["items"], result["lsn"]
+
+
+class QueryPage(list):
+    """The rows of one query page, and the token that resumes after it (None after the last page)."""
+
+    def __init__(self, rows, continuation):
+        super().__init__(rows)
+        self.continuation = continuation
 
 
 class Batch:

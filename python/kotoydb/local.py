@@ -40,13 +40,16 @@ class LocalAccount(Account):
     A directory that already holds a topology.json is reopened with that topology, and the shape arguments
     (regions, partitions, members and the rest) are ignored, because its groups and addresses are fixed.
     Every member listens on loopback; clients run on this host and read topology.json directly.
+    With faults, every process (members, the control plane and the drivers of clients) watches
+    DIRECTORY/faults.json (KOTOY_FAULTS), so isolate() and heal() can cut and restore the network.
     """
 
     def __init__(self, directory, *, regions=("tokyo", "osaka"), write_region=None, write_regions=None, partitions=2,
                  members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0),
                  throttle_timeout_ms=10000, strong_timeout_ms=10000, auto_failover=None, feed_retention=1000,
-                 snapshot_entries=10000, console_port=0, token=None, executable=None):
+                 snapshot_entries=10000, console_port=0, token=None, executable=None, faults=False):
         self.directory = Path(directory)
+        self.faults = self.directory / "faults.json" if faults else None
         self.binary = _binary(executable)
         self.token = token or os.environ.get("KOTOY_TOKEN") or None
         self.console_port = console_port
@@ -99,8 +102,30 @@ class LocalAccount(Account):
         path.write_text(json.dumps({**self._live(), **changes}, indent=2))
         return path
 
+    def _environment(self):
+        """What every process of the account needs in its environment besides os.environ."""
+        return {**({"KOTOY_TOKEN": self.token} if self.token else {}),
+                **({"KOTOY_FAULTS": str(self.faults)} if self.faults else {})}
+
     def client(self, region, **options):
-        return Client(self.path, region, executable=self.binary, **options)
+        return Client(self.path, region, executable=self.binary, environment=self._environment(), **options)
+
+    def _cut(self, pairs):
+        if self.faults is None:
+            raise KotoyError("create the LocalAccount with faults=True to cut the network")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        temporary = self.faults.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"cut": pairs}))
+        temporary.replace(self.faults)
+
+    def isolate(self, region):
+        """Cuts every link between region and the other sites: the other regions and the control plane
+        ("control"). Its members, and the drivers of its clients, still reach each other."""
+        self._cut([[region, other] for other in [*self.regions, "control"] if other != region])
+
+    def heal(self):
+        """Restores every link that isolate() cut."""
+        self._cut([])
 
     def start(self, timeout=90):
         """Runs `kotoy start` and waits until every member is ready and every Raft group has a leader."""
@@ -109,7 +134,10 @@ class LocalAccount(Account):
         log = self.directory / "logs" / "start.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         offset = log.stat().st_size if log.exists() else 0
-        env = {**os.environ, "KOTOY_TOKEN": self.token} if self.token else None
+        if self.faults is not None and not self.faults.exists():
+            self.heal()
+        extra = self._environment()
+        env = {**os.environ, **extra} if extra else None
         with open(log, "ab") as output:
             self._process = subprocess.Popen(
                 [self.binary, "start", str(self.directory), "--listen", f"127.0.0.1:{self.console_port}"],

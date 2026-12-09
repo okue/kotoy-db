@@ -1,6 +1,6 @@
 # クエリの実行
 
-`query_items` の SQL は2段階で実行する。物理パーティションの各メンバーが WHERE で絞り込み、ドライバーが残りの処理（並べ替え、集計、射影、OFFSET/LIMIT）を受け持つ。構文と関数は [SQL クエリ](../guides/sql.md)にある。
+`query_items` の SQL は、物理パーティションのメンバーとドライバーで分けて実行する。メンバーは WHERE で絞り込み、クエリの形に応じて答えを減らしてから返す。減らした答えとは、先頭の何件か、ORDER BY の上位、行ごとに1件、グループごとの途中の集計である。ドライバーはそれを合わせて行を作り、ページに切る。構文と関数は [SQL クエリ](../guides/sql.md)にある。
 
 ## 1つのクエリの流れ
 
@@ -10,23 +10,24 @@ sequenceDiagram
     participant G as driver
     participant P0 as partition 0 のメンバー
     participant P1 as partition 1 のメンバー
-    C->>G: query, parameters
-    Note over G: Query.parse・パラメーターの検査<br/>問い合わせるパーティションを決める
-    par パーティションごとに並列
-        G->>P0: doc_read（prefix, query, parameters, limit）
-        Note over P0: prefix の範囲かインデックスを走査し<br/>WHERE を評価
-        P0-->>G: 一致したアイテム
+    C->>G: query, parameters, max_item_count, continuation
+    Note over G: Query.parse・パラメーターの検査<br/>問い合わせるパーティションを決める<br/>continuation から続きの位置を読む
+    par パーティションごと（並べ替えのないクエリは順に）
+        G->>P0: doc_read（prefix, query, parameters, limit, cursor, after, scan_limit）
+        Note over P0: after から最大 scan_limit 件を走査し<br/>WHERE を評価して答えを減らす
+        P0-->>G: result, next
+        G->>P0: next があれば after に渡して続きを読む
+        P0-->>G: result, next = なし
     and
         G->>P1: doc_read（同じ要求）
-        Note over P1: prefix の範囲かインデックスを走査し<br/>WHERE を評価
-        P1-->>G: 一致したアイテム
+        P1-->>G: result, next = なし
     end
-    Note over G: Query.finish<br/>集計あり: GROUP BY → 射影<br/>集計なし: ORDER BY → 射影<br/>→ DISTINCT → OFFSET/LIMIT → TOP
-    G-->>C: items, partitions（番号: LSN）, members, indexes, scanned, partitionKey, session
+    Note over G: QueryPager<br/>パーティションの答えを合わせる<br/>→ 射影 → DISTINCT → OFFSET/LIMIT → TOP<br/>→ ページに切る
+    G-->>C: items, continuation, partitions, members, indexes, scanned, requests, partitionKey, session
 ```
 
-- **メンバー側:** `DocumentPartition` が、論理パーティション（`コンテナー \0 パーティションキー \0`）かコンテナー全体（`コンテナー \0`）の範囲のアイテムを読み、アイテムごとに JSON をパースして `Query.matches` を評価する。WHERE に[インデックス](#セカンダリインデックス)のあるパスの条件があるときは、インデックスが指すアイテムだけを読む。[DocumentPartition](../../server/src/main/kotlin/kotoy/partition/DocumentPartition.kt)
-- **ドライバー側:** 全パーティションから返ったアイテムをまとめ、`Query.finish` で結果の行を作る。[Driver](../../server/src/main/kotlin/kotoy/driver/Driver.kt) · [Query](../../sql/src/main/kotlin/kotoy/sql/Query.kt)
+- **メンバー側:** `DocumentReads` が、論理パーティション（`コンテナー \0 パーティションキー \0`）かコンテナー全体（`コンテナー \0`）の範囲を、キーの順か[インデックス](#セカンダリインデックス)の順に走査する。アイテムごとに JSON をパースして `Query.matches` を評価し、一致を `PartitionScan` に渡す。読むのは、RocksDB のスナップショット（view）である。[DocumentReads](../../server/src/main/kotlin/kotoy/partition/DocumentReads.kt)
+- **ドライバー側:** `QueryPager` が、パーティションごとの答えを合わせて結果の行を作り、ページに切る。[Driver](../../server/src/main/kotlin/kotoy/driver/Driver.kt) · [Paging](../../sql/src/main/kotlin/kotoy/sql/Paging.kt)
 
 ## SQL の処理系
 
@@ -37,8 +38,8 @@ SQL の字句解析・構文解析・評価は、`sql` モジュールに Kotlin
 | 字句解析 | `Parser.kt` の `tokenize` | 識別子・数値・文字列・`@パラメーター`・記号に分ける。`--` から行末までのコメントは読み飛ばす |
 | 構文解析 | `Parser`（再帰下降） | `OR` → `AND` → `NOT` → 比較 → 加減と連結 → 乗除 → 単項 → `.x`・`[0]` → 基本要素の順に下り、構文木（`Expr`）を作る。入れ子の深さに上限があり、深いクエリでスタックがあふれない |
 | 評価 | `Eval.kt` の `eval` | 構文木を、1件のアイテム（Jackson の `JsonNode`）に対して再帰的にたどって値を求める。`undefined` は Kotlin の `null` で表す |
-| 絞り込み | `Query.matches` | WHERE が `true` になるかを判定する。メンバーで動く |
-| 仕上げ | `Query.finish` | GROUP BY と集計、ORDER BY、射影、DISTINCT、OFFSET/LIMIT、TOP を、この順に行う。ドライバーで動く |
+| 絞り込みと縮約 | `Query.matches`・`PartitionScan` | WHERE が `true` になるかを判定し、一致をクエリの形に応じて減らす。メンバーで動く |
+| 併合とページ | `QueryPager` | パーティションの答えを合わせ、射影、DISTINCT、OFFSET/LIMIT、TOP を行い、ページに切る。ドライバーで動く |
 | 条件の取り出し | `Query.equality`・`Query.indexRanges` | WHERE の最上位の AND から、パスと定数の条件を取り出す。パーティションキーでの絞り込みとインデックスの範囲に使う |
 
 たとえば `WHERE c.total > 10 AND c.status = 'paid'` は、次の構文木になる。
@@ -49,7 +50,7 @@ Binary(AND,
   Binary(=, Member(Doc, Literal("status")), Literal("paid")))
 ```
 
-`{"id": "o2", "status": "paid"}` に対して評価すると、`c.total` は `undefined`、`undefined > 10` も `undefined` になり、`AND` の結果も `undefined` なので WHERE はこのアイテムを除く。型が合わない演算も、例外を投げずに `undefined` を返す。Strong・Bounded の読み取りでは評価がステートマシンの中（ログの適用）で動くので、例外を投げるとログの適用が止まってしまうためである。
+`{"id": "o2", "status": "paid"}` に対して評価すると、`c.total` は `undefined`、`undefined > 10` も `undefined` になり、`AND` の結果も `undefined` なので WHERE はこのアイテムを除く。型が合わない演算も、例外を投げずに `undefined` を返す。Cosmos DB と同じ扱いで、そうしたアイテムは条件を満たさないだけになる。
 
 - **実行計画はない:** 処理の順は上の表で固定で、コストに基づく計画の選択はない。インデックスも「等値の条件を範囲より優先する」という規則だけで選ぶ。
 - **値の比較:** 等値・大小・並べ替え・GROUP BY のキーは、Cosmos DB の規則（型の順、`1 = 1.0`、`undefined` の扱い）に合わせて `Eval.kt` で定義している。規則は [undefined と null](../guides/sql.md#undefined-と-null) にある。
@@ -64,6 +65,47 @@ Binary(AND,
 
 パーティションキーは文字列なので、等値条件で絞るのは値が文字列のときだけである。
 
+## パーティションが返すもの
+
+結果に要らないものを各パーティションで落としてから返す。何を返すかは、クエリがアイテムから行を作る方法（`Query.shape`）で決まる。[PartitionScan](../../sql/src/main/kotlin/kotoy/sql/Paging.kt)
+
+| クエリの形 | パーティションが返すもの | ドライバーがすること |
+| --- | --- | --- |
+| ORDER BY・集計・DISTINCT がない | 一致したアイテムを、ページに残る件数まで（`limit`） | パーティションを番号順に1つずつ読み、ページが埋まったら止める |
+| ORDER BY がある | 一致のうち、前のページの最後の行（`cursor`）より後ろの上位 `limit` 件を、ORDER BY の順で | 各パーティションの上位を合わせ、先頭からページに入れる |
+| DISTINCT がある | 同じ行になる一致のうち1件（ORDER BY があれば、その順で最初のもの） | 行ごとにもう一度まとめる |
+| 集計・GROUP BY がある | グループごとに、最初の一致と、各集計の途中の値 | グループごとに途中の値を合わせ、行を作る |
+
+- **`limit` の件数:** ページの件数に、OFFSET で飛ばす残りの件数を足したもの。LIMIT や TOP が先に尽きるなら、その件数にする。1つの一致からできる行は1つ以下なので、この件数があればページは埋まる。
+- **集計の途中の値:** `COUNT` は件数、`SUM`・`AVG` は件数・整数の和・浮動小数点の和・数値でない値があったか、`MIN`・`MAX` はその時点の値を返す。ドライバーはこれを合わせてから最終の値を出すので、結果は全件を1か所で集計したときと同じになる。ただし小数の和は、足す順の違いで最後の桁が変わりうる。
+- **同点の順:** ORDER BY の値が等しい行は、パーティション番号、アイテムのキーの順に並べる。並べ替えのないクエリでパーティションを順に読んだときと同じ順になる。
+
+## ページング
+
+`max_item_count` を渡すと、結果を最大その件数ずつのページに分けて返す。応答の `continuation` を次の要求に渡すと、そのページの続きから返す。最後のページでは `continuation` が `null` になる。渡さなければ、全部の行を1ページで返す。
+
+- **トークンの中身:** 結果の何行目まで返したか（OFFSET で飛ばした行も数える）、並べ替えのないクエリではパーティションの番号と走査の位置、ORDER BY のクエリでは最後に返した行の ORDER BY の値・パーティション・アイテムのキー。JSON を Base64URL にした文字列で、クライアントは中身を解釈しない。
+- **トークンが合うクエリ:** トークンには、コンテナー、パーティションキーの絞り込み、SQL、パラメーターのハッシュが入っている。違うクエリに渡すと `The continuation token belongs to another query or other parameters` で拒否する。
+- **ページを作る手間:** 並べ替えのないクエリは、前のページが止まった位置から読むので、ページの数だけ読む量が増えることはない。ORDER BY・DISTINCT・集計のクエリは、ページごとに対象の全件を読む。ORDER BY にインデックスを使わないので、後ろのページだけを読む方法がないためである。ORDER BY のときにメモリーに残るのは各パーティションの上位 `limit` 件だけで、DISTINCT と集計は行かグループの数だけ残る。
+- **ページの間の一貫性:** ページごとに、その時点の状態を読む。ページの間に書き込まれたアイテムは、後のページに出ることも出ないこともある。ORDER BY の値が変わったアイテムは、2回出ることも、1回も出ないこともある。Cosmos DB の継続トークンと同じ扱いである。
+- **空のページ:** 並べ替えのないクエリでは、ページがちょうど埋まったときに、残りがあるかどうかは次の要求まで分からない。そのため最後のページが空で、`continuation` が `null` になることがある。
+
+## 1回の要求で読む件数
+
+メンバーは1回の `doc_read` で、走査の範囲を最大 `scan_limit` 件（ドライバーは 1,000 件を渡す）まで読む。まだ残りがあれば、応答の `next` に止まった位置（インデックスのパスと、最後に読んだキー）を入れる。ドライバーはそれを `after` に入れて同じパーティションにもう一度要求する。
+
+- **ねらい:** 1回の要求を短くし、メモリーに載るものを、読んでいるアイテム1件と減らした答えだけにする。走査はログの適用の外で行うので、走査の長さは書き込みを待たせない（[ログに載る読み取り](raft.md#ログに載る読み取り)）。
+- **数え方:** 上限には、インデックスで見たが別の論理パーティションのものだったエントリーも数える。`scanned` は実際に読んだアイテムの数、`requests` はパーティションごとの要求の数である。
+- **最後の1件:** 走査は1件先を見ている。止まった位置が範囲の最後なら `next` を返さないので、空の要求を余分に送らない。
+- **インデックスが変わったとき:** `after` のインデックスがもうないメンバーは、続きの位置を解釈できない。応答の `error` で知らせる。ドライバーはクエリを失敗させるので、最初のページからやり直す。
+
+## 整合性レベルはパーティションごと
+
+各パーティションへの `doc_read` は、1件の読み取りと同じ経路を通る。Strong・Bounded ならログに載せて読み、Session・Prefix・Eventual ならメンバーの適用済み状態から読む（[読み取りの鮮度](raft.md#読み取りの鮮度)）。
+
+- **要求ごとの時点:** 1回の `doc_read` は1つの時点を読む。結果の `partitions` は、パーティションごとに最後の要求が読んだ LSN を示す。パーティションをまたいで、また 1,000 件を超えて何回かに分けて読んだパーティションの中でも、同じ瞬間の状態を読む保証はない。パーティションをまたぐトランザクションがないので、1つのトランザクションの書き込みが一部のパーティションにだけ見えることはない。Cosmos DB と同じ扱いである。
+- **読むメンバー:** Strong・Bounded では、要求を受けたリーダーだけが、ログの位置の状態を適用の後に読み、WHERE の評価と答えの縮約を行う。フォロワーは読まない。Session 以下では、ドライバーが選んだ1つのメンバーが、その適用済み状態を読む。どちらも、走査の間にそのメンバーのログの適用は止まらない（[ログに載る読み取り](raft.md#ログに載る読み取り)）。
+
 ## セカンダリインデックス
 
 コンテナーごとに、インデックスを作るパスを `topology.json` の `containers.<name>.indexes`（`kotoy start --indexes /status,/total`）で宣言する。Cosmos DB の既定（全パスに自動でインデックスを作る）と違い、宣言したパスにだけ作る。
@@ -71,6 +113,7 @@ Binary(AND,
 - **エントリー:** アイテムが宣言したパスに値を持つと、`コンテナー \0 パス \0 値 \0 アイテムのキー` を `kotoy-replication-v1` column family（先頭バイト `0x03`）に置く。アイテムの変更と同じ WriteBatch で更新するので、アイテムとずれない。[IndexKeys](../../server/src/main/kotlin/kotoy/partition/IndexKeys.kt)
 - **値の並び:** 型の順は `null` < 真偽値 < 数値 < 文字列で、Cosmos DB と同じ。数値は大小の順に並ぶ 16 進表記で、文字列は先頭 256 文字で保存する。配列・オブジェクトの値と、値のないパスはインデックスに載せない。
 - **使える条件:** WHERE の最上位の AND にある、定数（リテラルかパラメーター）との `=`、`IN`、`<`、`<=`、`>`、`>=`、`BETWEEN`。範囲の両端は同じ型であること。複数のパスが使えるときは、等値の条件を範囲より優先する。[Query.indexRanges](../../sql/src/main/kotlin/kotoy/sql/Query.kt)
+- **走査の順:** `IN` の値は重複を除いて値の順に並べ、エントリーのキーの順に読む。読む順は値の順、同じ値の中はアイテムのキーの順である。ORDER BY のないクエリの行もこの順になる。
 - **WHERE の再評価:** インデックスの範囲は、条件を満たすアイテムを必ず含む（長い文字列の比較などで余分も含む）。引いたアイテムには WHERE を評価し直す。
 - **結果:** `indexes` はパーティションごとに使ったパス（使わなければ `null`）、`scanned` は読んだアイテムの数。コンソールの「クエリ」の「統計とルーティング」に出る。
 - **定義の変更:** メンバーは起動時とスナップショットの復元時に、宣言とインデックスの定義を比べ、違えば作り直す。
@@ -82,24 +125,11 @@ SELECT * FROM c WHERE c.status = 'open' AND c.total > 100
   → /status のエントリー 'open' だけを読み、各アイテムで total > 100 を確かめる
 ```
 
-## 整合性レベルはパーティションごと
-
-各パーティションへの `doc_read` は、1件の読み取りと同じ経路を通る。Strong・Bounded ならログに載せて読み、Session・Prefix・Eventual ならメンバーの適用済み状態から読む（[読み取りの鮮度](raft.md#読み取りの鮮度)）。
-
-- **パーティションごとの時点:** 結果の `partitions` は、パーティションごとにどの LSN の状態を読んだかを示す。パーティションをまたいで、同じ瞬間の状態を読む保証はない。パーティションをまたぐトランザクションがないので、1つのトランザクションの書き込みが一部のパーティションにだけ見えることはない。Cosmos DB と同じ扱いである。
-- **評価の場所:** Strong・Bounded では、WHERE の評価がステートマシンの中（ログの適用）で動く。評価は例外を投げないので、型が合わない比較や存在しないプロパティーは `undefined` になり、条件を満たさないだけになる（[SQL の処理系](#sql-の処理系)）。
-
-## 件数の上限を各パーティションに渡す
-
-ORDER BY・集計（GROUP BY を含む）・DISTINCT がないとき、`OFFSET m LIMIT n` なら `m + n` 件、`TOP n` なら `n` 件を `limit` として各パーティションに渡す。メンバーは一致したアイテムがその件数に達したら評価をやめる。
-
-ORDER BY などがあるときは、どのアイテムが上位に来るかを全件を見るまで決められないので、一致した全件を返す。
-
 ## 制約
 
 - **インデックスは宣言したパスだけ:** それ以外の条件では、走査範囲のアイテムを1件ずつパースして評価する。コンテナー全体のクエリは、アイテム数に比例して遅くなる。OR・関数・パス同士の比較はインデックスを使わない。複合インデックスと ORDER BY へのインデックスの利用はない。
-- **走査はメモリーに載せる:** メンバーは走査範囲（インデックスを使うときは引いたアイテム）を読み切ってから評価する。`limit` が減らすのは評価と転送の量で、RocksDB から読む量は変わらない。
-- **ページングはない:** 結果はすべて1つの応答で返る。継続トークンはない。
-- **ドライバーで全件を持つ:** ORDER BY・集計・DISTINCT は、一致した全件をドライバーのメモリーに集めてから処理する。
+- **ORDER BY・DISTINCT・集計はページごとに全件を読む:** 後ろのページも、最初のページと同じだけ読む（[ページング](#ページング)）。
+- **DISTINCT と集計の行はドライバーが全部持つ:** 異なる行の数やグループの数が多いと、ドライバーのメモリーに載る量も増える。ページに分けても減らない。
+- **1パーティションの中も1つの時点ではない:** 1,000 件を超えるパーティションは何回かに分けて読むので、Strong のクエリでも、パーティション全体を1つの LSN で読む保証はない（[1回の要求で読む件数](#1回の要求で読む件数)）。
 
 測定値は[1リージョンの測定結果](../performance/single-region.md)にある。

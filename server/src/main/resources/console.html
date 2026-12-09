@@ -702,7 +702,7 @@ function renderContext() {
     onchange: e => { ctx.member = e.target.value; saveCtx(); } },
     h("option", { value: "" }, "自動"), ids.map(id => h("option", { value: id, selected: String(id) === ctx.member }, `n${id}`)));
   const token = state.sessions[ctx.region] || {};
-  const tokenText = Object.keys(token).length ? Object.entries(token).map(([p, lsn]) => `p${p}:${lsn}`).join(" ") : "なし";
+  const tokenText = Object.keys(token).length ? Object.entries(token).map(([p, seen]) => `p${p}:${seen.lsn}${seen.epoch ? `@e${seen.epoch}` : ""}`).join(" ") : "なし";
   const session = h("button", { class: "chip-button", title: "セッショントークン", onclick: e => sessionPopover(e.currentTarget) },
     h("span", { class: "muted" }, "セッション"), h("span", { class: "mono" }, tokenText));
   fill(document.getElementById("context"), 
@@ -718,8 +718,9 @@ function sessionPopover(anchor) {
   const token = state.sessions[state.ctx.region] || {};
   const pop = h("div", { class: "popover", style: `top:${rect.bottom + 8}px; left:${Math.max(8, rect.left - 120)}px` },
     h("div", { style: "font-weight:600; margin-bottom:6px" }, `${state.ctx.region} のセッショントークン`),
-    h("p", { class: "hint", style: "margin:0 0 8px" }, "このリージョンのドライバーが見た最大の LSN（パーティションごと）です。Session の読み取りは、この LSN 以上を持つメンバーから読みます。コンソールのタブはリージョンごとに 1 つのセッションを共有します。"),
-    Object.keys(token).length ? h("table", {}, h("tbody", {}, Object.entries(token).map(([p, lsn]) => h("tr", {}, h("td", {}, `p${p}`), h("td", { class: "num mono" }, lsn)))))
+    h("p", { class: "hint", style: "margin:0 0 8px" }, "このリージョンのドライバーが見た最大の LSN と epoch（パーティションごと）です。Session の読み取りは、この LSN 以上で、この epoch 以降のメンバーから読みます。コンソールのタブはリージョンごとに 1 つのセッションを共有します。"),
+    Object.keys(token).length ? h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, ""), h("th", { class: "num" }, "LSN"), h("th", { class: "num" }, "epoch"))),
+      h("tbody", {}, Object.entries(token).map(([p, seen]) => h("tr", {}, h("td", {}, `p${p}`), h("td", { class: "num mono" }, seen.lsn), h("td", { class: "num mono" }, seen.epoch)))))
       : h("p", { class: "hint" }, "まだ何も読み書きしていません。"),
     h("div", { style: "display:flex; gap:8px; margin-top:10px" },
       h("button", { class: "btn small", onclick: async () => { await execute("clear_session", {}, { log: false }); pop.remove(); toast("info", "セッショントークンをクリアしました", "Session の読み取りが、自分の書き込みを待たなくなります"); } }, "クリア"),
@@ -1320,29 +1321,37 @@ PAGES.query = {
     this.params = h("textarea", { class: "editor", style: "min-height:70px", spellcheck: "false", "aria-label": "パラメーター" });
     this.params.value = this.paramText ?? pretty(firstParams);
     this.pk = h("input", { type: "text", placeholder: "なし（WHERE から判断）", value: this.pkText ?? "" });
+    this.pageSize = h("input", { type: "number", min: "1", placeholder: "なし（全件を 1 ページで）", value: this.pageSizeText ?? "" });
     const containerSelect = h("select", { onchange: e => { this.container = e.target.value; } },
       Object.keys(state.account.containers).map(c => h("option", { value: c, selected: c === this.container }, c)));
     const templateSelect = h("select", { onchange: e => { const t = this.templates()[e.target.value]; if (t) { this.editor.value = t[1]; this.params.value = pretty(t[2]); } e.target.value = ""; } },
       h("option", { value: "" }, "例を挿入…"), this.templates().map(([label], i) => h("option", { value: i }, label)));
     this.output = h("div", {});
-    root.append(pageHead("クエリ", "Cosmos DB 風の SQL で 1 つのコンテナーを検索します。WHERE は各パーティションで、並べ替えと集計はドライバーで評価します。"),
+    root.append(pageHead("クエリ", "Cosmos DB 風の SQL で 1 つのコンテナーを検索します。各パーティションが WHERE を評価して、上位の件数や途中までの集計を返し、ドライバーがまとめます。"),
       h("div", { class: "card" }, h("div", { class: "card-body query-grid" },
         h("div", {}, this.editor, h("div", { style: "display:flex; gap:8px; margin-top:8px; align-items:center" },
           h("button", { class: "btn primary", onclick: () => this.run() }, "実行"), h("span", { class: "kbd" }, "⌘/Ctrl + Enter"), h("span", { style: "margin-left:auto" }, templateSelect))),
         h("div", { class: "query-side" }, h("label", {}, "コンテナー", containerSelect), h("label", {}, "パラメーター（JSON）", this.params),
-          h("label", {}, "partition_key（任意）", this.pk)))),
+          h("label", {}, "partition_key（任意）", this.pk), h("label", {}, "1 ページの件数（max_item_count）", this.pageSize)))),
       h("div", { class: "card" }, this.output));
     this.render();
   },
   async run() {
-    this.text = this.editor.value; this.paramText = this.params.value; this.pkText = this.pk.value;
+    this.text = this.editor.value; this.paramText = this.params.value; this.pkText = this.pk.value; this.pageSizeText = this.pageSize.value;
     let parameters;
     try { parameters = this.params.value.trim() ? JSON.parse(this.params.value) : {}; } catch (error) { this.error = `パラメーターが JSON として正しくありません: ${error.message}`; this.render(); return; }
+    const pageSize = this.pageSize.value.trim() ? Number(this.pageSize.value) : null;
+    if (pageSize !== null && !(Number.isInteger(pageSize) && pageSize > 0)) { this.error = "1 ページの件数は 1 以上の整数で指定してください"; this.render(); return; }
+    this.request = { container: this.container, query: this.editor.value, parameters, partition_key: this.pk.value.trim() || null, max_item_count: pageSize };
+    await this.load(null, 1, 0);
+  },
+  // Runs one page of the last query: the first (continuation null) or the one after the shown page.
+  async load(continuation, page, before) {
     this.error = null;
     fill(this.output, h("div", { class: "empty" }, h("b", {}, "実行中…")));
     try {
-      const reply = await execute("query", { container: this.container, query: this.editor.value, parameters, partition_key: this.pk.value.trim() || null });
-      this.last = { reply, consistency: state.ctx.consistency };
+      const reply = await execute("query", { ...this.request, continuation });
+      this.last = { reply, consistency: state.ctx.consistency, page, before };
     } catch (error) { this.error = error.message; this.last = null; }
     this.render();
   },
@@ -1354,17 +1363,25 @@ PAGES.query = {
     if (this.error) { fill(this.output, tabs, h("div", { class: "error-box" }, this.error)); return; }
     if (!this.last) { fill(this.output, tabs, h("div", { class: "empty" }, h("b", {}, "クエリを実行すると、結果がここに表示されます"),
       "パーティションキーの等値条件があるクエリは 1 つのパーティションだけを読み、ないクエリは全パーティションを読みます。「統計とルーティング」で違いを確かめられます。")); return; }
-    const { reply, consistency } = this.last, result = reply.result, items = result.items;
+    const { reply, consistency, page, before } = this.last, result = reply.result, items = result.items;
+    const paging = this.request?.max_item_count != null || page > 1
+      ? h("div", { class: "result-meta", style: "display:flex; gap:12px; align-items:center" },
+          h("span", {}, `ページ ${page}（${before + 1}〜${before + items.length} 件目）`),
+          result.continuation ? h("button", { class: "btn small", onclick: () => this.load(result.continuation, page + 1, before + items.length) }, "次のページ")
+            : h("span", { class: "faint" }, "最後のページです"),
+          page > 1 ? h("button", { class: "btn small", onclick: () => this.load(null, 1, 0) }, "最初のページ") : null)
+      : null;
     let body;
     if (this.tab === "results") {
-      if (!items.length) body = h("div", { class: "empty" }, h("b", {}, "結果は 0 件です"));
+      if (!items.length) body = h("div", { class: "empty" }, h("b", {}, result.continuation ? "このページは 0 件です。続きがあります" : "結果は 0 件です"));
       else if (this.view === "json") body = h("pre", { class: "json" }, pretty(items));
       else {
         const objects = items.every(v => v && typeof v === "object" && !Array.isArray(v));
         const columns = objects ? [...new Set(items.slice(0, 100).flatMap(Object.keys))] : ["値"];
         body = h("div", { class: "table-wrap", style: "max-height:560px" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", { class: "num", style: "width:48px" }, "#"), columns.map(c => h("th", {}, c)))),
-          h("tbody", {}, items.map((v, i) => h("tr", {}, h("td", { class: "num faint" }, i + 1), objects ? columns.map(c => h("td", { class: "mono" }, c in v ? compact(v[c]) : "")) : h("td", { class: "mono" }, compact(v)))))));
+          h("tbody", {}, items.map((v, i) => h("tr", {}, h("td", { class: "num faint" }, before + i + 1), objects ? columns.map(c => h("td", { class: "mono" }, c in v ? compact(v[c]) : "")) : h("td", { class: "mono" }, compact(v)))))));
       }
+      body = h("div", {}, paging, body);
     } else {
       const asked = Object.entries(result.partitions);
       const routed = result.partitionKey != null;
@@ -1375,16 +1392,27 @@ PAGES.query = {
           routed ? `パーティションキー ${compact(result.partitionKey)} で絞り込めたので、それを持つ物理パーティション p${asked[0]?.[0]} の論理パーティションだけを読みました。`
             : Object.values(result.indexes ?? {}).some(Boolean) ? "パーティションキーで絞り込めないため全ての物理パーティションに問い合わせ、それぞれインデックスで読むアイテムを絞り込みました。"
             : "パーティションキーで絞り込めないため、全ての物理パーティションで WHERE を評価し、ドライバーで結果をまとめました。アイテムが増えるほど遅くなります。"),
+          h("p", { class: "hint", style: "margin-top:0" }, shapeHint(this.request?.query ?? "")),
           h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "物理パーティション"), h("th", { class: "num" }, "読んだ時点の LSN"), h("th", {}, "答えたメンバー"),
-              h("th", {}, "インデックス"), h("th", { class: "num" }, "読んだアイテム"))),
+              h("th", {}, "インデックス"), h("th", { class: "num" }, "読んだアイテム"), h("th", { class: "num" }, "要求の数"))),
             h("tbody", {}, asked.map(([p, lsn]) => h("tr", {}, h("td", {}, `p${p}`), h("td", { class: "num mono" }, lsn), h("td", { class: "mono" }, result.members?.[p] ? `n${result.members[p]}` : "—"),
-              h("td", { class: "mono" }, result.indexes?.[p] ?? (routed ? "パーティションキー" : "なし（全件）")), h("td", { class: "num mono" }, result.scanned?.[p] ?? "—"))))),
+              h("td", { class: "mono" }, result.indexes?.[p] ?? (routed ? "パーティションキー" : "なし（全件）")), h("td", { class: "num mono" }, result.scanned?.[p] ?? "—"),
+              h("td", { class: "num mono" }, result.requests?.[p] ?? "—"))))),
+          h("p", { class: "hint" }, "メンバーは 1 回の要求でアイテムを最大 1000 件読みます。それより多いパーティションは、続きの位置を受け取って何回かに分けて読みます。"),
           h("p", { class: "hint" }, indexHint(result)),
-          h("p", { class: "hint" }, "パーティションごとに、それぞれの LSN の時点を読みます。パーティションをまたいで同じ瞬間を読む保証はありません。")));
+          h("p", { class: "hint" }, "パーティションごとに、それぞれの LSN の時点を読みます（何回かに分けて読んだパーティションは最後の要求の LSN）。パーティションをまたいで、また 1 つのパーティションの要求の間でも、同じ瞬間を読む保証はありません。")));
     }
     fill(this.output, tabs, body);
   },
 };
+// What each partition sent back, by the shape of the query.
+function shapeHint(text) {
+  const upper = text.toUpperCase();
+  if (/\b(COUNT|SUM|AVG|MIN|MAX)\s*\(/.test(upper) || /\bGROUP\s+BY\b/.test(upper)) return "集計のあるクエリなので、各パーティションはグループごとに途中までの集計値を返し、ドライバーがそれを合わせました。";
+  if (/\bDISTINCT\b/.test(upper)) return "DISTINCT のクエリなので、各パーティションは同じ行になるアイテムを 1 件にまとめて返しました。";
+  if (/\bORDER\s+BY\b/.test(upper)) return "ORDER BY のクエリなので、各パーティションはこのページに要る上位の件数だけを並べて返し、ドライバーがそれを合わせました。";
+  return "並べ替えのないクエリなので、パーティションを順に読み、ページが埋まったところで止めました。";
+}
 function indexHint(result) {
   const declared = state.account.containers[PAGES.query.container]?.indexes ?? [];
   const used = [...new Set(Object.values(result.indexes ?? {}).filter(Boolean))];

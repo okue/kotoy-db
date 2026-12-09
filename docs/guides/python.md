@@ -108,7 +108,7 @@ orders.query_items("SELECT * FROM c", consistency="prefix")
 
 ### セッションを引き継ぐ
 
-`session_token` は `{"物理パーティション番号": LSN}` です。別のクライアントに渡すと、そのクライアントでも自分の書き込みが読めます。
+`session_token` は `{"物理パーティション番号": {"epoch": epoch, "lsn": LSN}}` です。そのセッションが書いた・読んだ最大の epoch と LSN です。別のクライアントに渡すと、そのクライアントでも自分の書き込みが読めます。
 
 ```python
 with account.client("tokyo") as tokyo, account.client("virginia") as virginia:

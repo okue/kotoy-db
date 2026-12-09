@@ -15,22 +15,37 @@ class Recorder:
         event["index"] = len(self.history.events)
         self.history.events.append(event)
 
-    def write(self, process, key, value, start, end, lsn=None, outcome="ok", region="tokyo"):
+    def write(self, process, key, value, start, end, lsn=None, outcome="ok", region="tokyo", epoch=0):
         self._add(process=process, region=region, type="invoke", f="write", key=key, value=value, time=start)
         self._add(process=process, region=region, type=outcome, f="write", key=key, value=value, time=end,
-                  **({"lsn": lsn} if outcome == "ok" else {}))
+                  **({"lsn": lsn, "epoch": epoch} if outcome == "ok" else {}))
         return self
 
-    def read(self, process, key, start, end, lsn, item=None, region="osaka"):
+    def read(self, process, key, start, end, lsn, item=None, region="osaka", epoch=0):
         """item is (value, version) or None."""
         self._add(process=process, region=region, type="invoke", f="read", key=key, time=start)
-        self._add(process=process, region=region, type="ok", f="read", key=key, time=end, lsn=lsn,
+        self._add(process=process, region=region, type="ok", f="read", key=key, time=end, lsn=lsn, epoch=epoch,
                   items={key: list(item)} if item else {})
         return self
 
-    def final(self, lsn, items, region="tokyo", member=1):
-        self._add(process="final", region=region, member=member, type="ok", f="read_all", time=99, lsn=lsn,
+    def read_all(self, process, start, end, lsn, items, region="osaka", epoch=0):
+        self._add(process=process, region=region, type="invoke", f="read_all", key=None, time=start)
+        self._add(process=process, region=region, type="ok", f="read_all", key=None, time=end, lsn=lsn, epoch=epoch,
                   items={key: list(value) for key, value in items.items()})
+        return self
+
+    def final(self, lsn, items, region="tokyo", member=1, epoch=0):
+        self._add(process="final", region=region, member=member, type="ok", f="read_all", time=99, lsn=lsn,
+                  epoch=epoch, items={key: list(value) for key, value in items.items()})
+        return self
+
+    def failovers(self, starts, undone=()):
+        """starts maps each later epoch to the LSN it started at; undone lists (region, epoch, lsn, key, value)."""
+        self._add(process="final", type="info", f="epochs", value={str(e): lsn for e, lsn in starts.items()}, time=99)
+        for region in sorted({u[0] for u in undone}):
+            self._add(process="final", region=region, type="info", f="lost", time=99, value=[
+                dict(lsn=lsn, epoch=epoch, undone_in=epoch + 1, writes={key: value})
+                for r, epoch, lsn, key, value in undone if r == region])
         return self
 
 
@@ -128,6 +143,79 @@ class CheckerTest(unittest.TestCase):
                          {"members disagree after healing"})
 
 
+class FailoverCheckerTest(unittest.TestCase):
+    """Histories where a forced failover started epoch 1 at LSN 1, so LSNs 2 and 3 name different writes in
+    epochs 0 (tokyo, cut off and later undone) and 1 (osaka)."""
+
+    def lossy(self):
+        return (Recorder()
+                .write(0, "a", 1, 0.0, 0.1, lsn=1)
+                .write(0, "a", 2, 0.2, 0.3, lsn=2)                       # undone
+                .read(0, "a", 0.35, 0.4, lsn=2, item=(2, 2), region="tokyo")  # saw it before it was undone
+                .write(0, "b", 3, 0.5, 0.6, lsn=3)                       # undone
+                .write(1, "b", 4, 1.0, 1.1, lsn=2, region="osaka", epoch=1)
+                .write(1, "a", 5, 1.2, 1.3, lsn=3, region="osaka", epoch=1)
+                .read_all(1, 1.4, 1.5, lsn=3, items={"a": (5, 3), "b": (4, 2)}, epoch=1)
+                .read(0, "a", 2.0, 2.1, lsn=3, item=(5, 3), region="tokyo", epoch=1)  # tokyo rejoined
+                .final(3, {"a": (5, 3), "b": (4, 2)}, epoch=1)
+                .final(3, {"a": (5, 3), "b": (4, 2)}, region="osaka", epoch=1)
+                .failovers({1: 1}, undone=[("tokyo", 0, 2, "a", 2), ("tokyo", 0, 3, "b", 3)]))
+
+    def test_reused_lsns_are_told_apart_by_epoch_and_the_loss_is_counted_once(self):
+        report = check(self.lossy().history, "session")
+        self.assertTrue(report["valid"], report)
+        # Two acknowledged writes and the read that saw one of them were undone.
+        self.assertEqual(report["checks"]["lost"]["violations"], 3)
+        self.assertEqual(report["checks"]["prefix"]["violations"], 0)
+        # tokyo's client wrote LSN 3 in epoch 0, then read epoch 1's LSN 3, which lacks it: a consequence of the loss.
+        self.assertEqual((report["checks"]["session"]["violations"], report["checks"]["session"]["after_loss"]), (0, 1))
+        self.assertEqual(report["failovers"], [dict(epoch=1, start=1, writes=2, versions=2, seconds=0.4, since_cut=None)])
+
+    def test_strong_must_lose_nothing_and_bounded_only_within_its_bound(self):
+        history = self.lossy().history
+        self.assertFalse(check(history, "strong")["valid"])
+        self.assertTrue(check(history, "bounded", bound_versions=2)["valid"])
+        report = check(history, "bounded", bound_versions=1)
+        self.assertFalse(report["valid"])
+        self.assertEqual(report["checks"]["bounded"]["examples"][0]["message"],
+                         "a failover undid an acknowledged write more versions back than the bound")
+
+    def test_only_a_read_that_reached_the_failover_point_misses_an_undone_write_after_loss(self):
+        # Process 0 wrote b at LSN 3, which epoch 1 (started at LSN 2) undid.
+        h = (Recorder()
+             .write(1, "a", 1, 0.0, 0.1, lsn=1)
+             .write(1, "a", 2, 0.2, 0.3, lsn=2)
+             .write(0, "b", 3, 0.4, 0.5, lsn=3)
+             .read(0, "a", 0.6, 0.7, lsn=1, item=(1, 1), region="virginia")  # behind LSN 2: stale, a violation
+             .read(0, "a", 1.0, 1.1, lsn=2, item=(2, 2))                     # lacks only the undone write
+             .failovers({1: 2}, undone=[("tokyo", 0, 3, "b", 3)]))
+        report = check(h.history, "session")
+        self.assertEqual((report["checks"]["session"]["violations"], report["checks"]["session"]["after_loss"]), (1, 1))
+        self.assertFalse(report["valid"])
+
+    def test_a_region_that_skipped_writes_at_a_failover_breaks_the_prefix(self):
+        # virginia had LSN 1 when epoch 1 started at LSN 2, and claims LSN 3 without LSN 2's write.
+        h = (Recorder()
+             .write(0, "a", 1, 0.0, 0.1, lsn=1)
+             .write(0, "b", 2, 0.2, 0.3, lsn=2)
+             .write(1, "c", 3, 1.0, 1.1, lsn=3, region="osaka", epoch=1)
+             .read_all(2, 1.2, 1.3, lsn=3, items={"a": (1, 1), "c": (3, 3)}, region="virginia", epoch=1)
+             .failovers({1: 2}))
+        self.assertEqual(violations(check(h.history, "prefix")), {"prefix": 1})
+        self.assertFalse(check(h.history, "prefix")["valid"])
+
+    def test_a_write_kept_twice_after_a_failover_is_invalid(self):
+        # The driver retried value 2 in epoch 1 although epoch 1 already had it at LSN 2.
+        h = (Recorder()
+             .write(0, "a", 1, 0.0, 0.1, lsn=1)
+             .write(0, "a", 2, 0.2, None, outcome="info")
+             .read(1, "a", 0.5, 0.6, lsn=2, item=(2, 2))
+             .read(1, "a", 1.5, 1.6, lsn=3, item=(2, 3), epoch=1)
+             .failovers({1: 2}))
+        self.assertEqual(check(h.history, "eventual")["checks"]["valid"]["examples"][0]["message"],
+                         "a write applied twice")
+
+
 class JepsenRunTest(unittest.TestCase):
     """A short run against real processes: two regions, strong, a node killed every two seconds."""
 
@@ -141,7 +229,22 @@ class JepsenRunTest(unittest.TestCase):
         self.assertTrue(report["valid"], report)
         self.assertGreater(report["operations"].get("ok", 0), 20)
         self.assertTrue(any(e.get("f") == "kill" for e in history.events))
-        self.assertEqual(len([e for e in history.events if e.get("process") == "final"]), 6)
+        self.assertEqual(len([e for e in history.events if e.get("process") == "final" and e["f"] == "read_all"]), 6)
+
+    def test_cutting_off_the_write_region_fails_over_and_session_keeps_its_promises(self):
+        with tempfile.TemporaryDirectory() as directory:
+            account = LocalAccount(directory, regions=("tokyo", "osaka"), partitions=1, consistency="session",
+                                   rtt_ms={"tokyo/osaka": 10}, auto_failover=2, faults=True)
+            with account:
+                history = run(account, duration=13, nemesis="partition", interval=5, keys=3, seed=1)
+                self.assertEqual(account.write_region(), "osaka")
+        report = check(history, "session")
+        self.assertTrue(report["valid"], report)
+        # tokyo acknowledged writes until its lease ran out (1 s); osaka never received them.
+        [failover] = report["failovers"]
+        self.assertEqual(failover["epoch"], 1)
+        self.assertGreaterEqual(report["checks"]["lost"]["violations"], failover["writes"])
+        self.assertLess(failover.get("seconds", 0), 2.0)
 
 
 if __name__ == "__main__":

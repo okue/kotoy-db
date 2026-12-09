@@ -167,6 +167,17 @@ class AccountTest(unittest.TestCase):
                                         "GROUP BY c.customerId")
             self.assertEqual(sorted((g["customerId"], g["total"]) for g in groups),
                              [("query-0", 40), ("query-1", 60), ("query-2", 80), ("query-3", 100)])
+            # Pages of max_item_count rows; a continuation resumes after its page, and None ends the query.
+            by_total = "SELECT VALUE c.id FROM c WHERE c.kind = 'query' ORDER BY c.total"
+            pages = list(orders.query_pages(by_total, max_item_count=3))
+            self.assertEqual(pages, [["q0", "q1", "q2"], ["q3", "q4", "q5"], ["q6", "q7"]])
+            self.assertEqual(pages[-1].continuation, None)
+            resumed = next(orders.query_pages(by_total, max_item_count=3, continuation=pages[0].continuation))
+            self.assertEqual(resumed, ["q3", "q4", "q5"])
+            self.assertEqual(sorted(orders.query_items("SELECT VALUE c.id FROM c WHERE c.kind = 'query'", max_item_count=2)),
+                             [f"q{i}" for i in range(8)])
+            with self.assertRaisesRegex(KotoyError, "another query"):
+                next(orders.query_pages("SELECT VALUE c.id FROM c", max_item_count=3, continuation=pages[0].continuation))
             with self.assertRaisesRegex(KotoyError, "position"):
                 orders.query_items("SELECT * FROM c WHERE")
             with self.assertRaisesRegex(KotoyError, "@missing"):

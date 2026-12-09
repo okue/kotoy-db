@@ -3,6 +3,7 @@ package kotoy.partition
 import kotoy.storage.MutationBatch
 import kotoy.topology.json
 import kotoy.topology.string
+import org.apache.ratis.proto.RaftProtos.RaftPeerRole
 import org.apache.ratis.protocol.Message
 import org.apache.ratis.protocol.RaftClientRequest
 import org.apache.ratis.statemachine.TransactionContext
@@ -21,6 +22,17 @@ internal fun nowMs(): Double = java.time.Instant.now().let { it.epochSecond * 10
 
 /** Answers waiting document reads when they expire. One daemon thread serves every group in the process. */
 private val waitTimer = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("document-waits").factory())
+
+/** Scans for the reads in the log, after their apply, for every group in the process. */
+private val scans = Executors.newFixedThreadPool(maxOf(2, Runtime.getRuntime().availableProcessors()),
+    Thread.ofPlatform().daemon().name("document-scans-", 0).factory())
+
+/**
+ * The reply of a member that did not take a read from the client, so did not read. Ratis drops it, unless a
+ * client resends the request after the leader changed and that member's retry cache answers it; the client
+ * then puts the read into the log again ([GroupClient.submit]).
+ */
+internal const val UNANSWERED = "unanswered"
 
 internal class PartitionStateMachine(private val options: PartitionOptions = PartitionOptions(),
     open: () -> ReplicaSnapshots) : BaseStateMachine() {
@@ -140,11 +152,17 @@ internal class PartitionStateMachine(private val options: PartitionOptions = Par
         return super.startTransaction(request)
     }
 
+    /**
+     * Applies one log entry. A read only takes its place in the log here: the member that took it from the
+     * client reads a view of the state at that place, and a scan does so on another thread, so the entries
+     * after it apply meanwhile. The other members do not read at all.
+     */
     @Synchronized
     override fun applyTransaction(trx: TransactionContext): CompletableFuture<Message> {
         val entry = trx.logEntry
         val position = entry.index + 1
         val before = documentStatus()
+        var scan: ReplicatedCommand.DocRead? = null
         val result = when (val command = decodeCommand(entry.stateMachineLogEntry.logData)) {
             ReplicatedCommand.Barrier -> {
                 replica.apply(position, empty)
@@ -153,15 +171,31 @@ internal class PartitionStateMachine(private val options: PartitionOptions = Par
             is ReplicatedCommand.DocWrite -> documents.write(position, command)
             is ReplicatedCommand.DocReplicate -> documents.replicate(position, command)
             is ReplicatedCommand.DocAck -> documents.ack(position, command)
-            is ReplicatedCommand.DocRead -> documents.read(position, command)
+            is ReplicatedCommand.DocRead -> {
+                documents.pass(position)
+                when {
+                    trx.serverRole != RaftPeerRole.LEADER -> mapOf("index" to position, UNANSWERED to true)
+                    command.key != null -> documents.reads().use { it.items(command.key, null, null) }
+                    else -> {
+                        scan = command
+                        emptyMap()
+                    }
+                }
+            }
             is ReplicatedCommand.DocEpoch -> documents.startEpoch(position, command)
             is ReplicatedCommand.DocFence -> documents.fence(position, command)
         }
         updateLastAppliedTermIndex(entry.term, entry.index)
         recordAdvance(before)
         wake()
-        return CompletableFuture.completedFuture(Message.valueOf(json.writeValueAsString(result)))
+        val read = scan ?: return CompletableFuture.completedFuture(message(result))
+        // Still under the lock, so the view shows the state at the read's place. Ratis applies the next entries
+        // without waiting for the future; the reply goes out when it completes.
+        val reads = documents.reads()
+        return CompletableFuture.supplyAsync({ reads.use { message(it.items(null, read.prefix, read.filter)) } }, scans)
     }
+
+    private fun message(reply: Map<String, Any?>): Message = Message.valueOf(json.writeValueAsString(reply))
 
     /** Answers the parked reads that now have something new to return. */
     private fun wake() {
@@ -173,7 +207,7 @@ internal class PartitionStateMachine(private val options: PartitionOptions = Par
 
     private fun answer(waiter: Waiter) {
         try {
-            waiter.future.complete(Message.valueOf(json.writeValueAsString(staleRead(waiter.command, waiter.minIndex))))
+            waiter.future.complete(message(staleRead(waiter.command, waiter.minIndex)))
         } catch (failure: Exception) {
             waiter.future.completeExceptionally(IOException(failure.message, failure))
         }
@@ -196,26 +230,35 @@ internal class PartitionStateMachine(private val options: PartitionOptions = Par
 
     /**
      * `doc_feed` and `doc_status` may carry `wait_ms` (at most 1000, below the member read timeout of GroupClient): if the partition has nothing new for
-     * the caller yet, the answer waits until a later apply has, or until the time is up.
+     * the caller yet, the answer waits until a later apply has, or until the time is up. A `doc_read` takes a
+     * view under the lock and reads it after, so that this member applies the log meanwhile.
      */
-    @Synchronized
     override fun queryStale(request: Message, minIndex: Long): CompletableFuture<Message> {
         return try {
             val command = json.readTree(request.content.newInput())
-            if (command.string("op") == "doc_trace") {
-                return CompletableFuture.completedFuture(Message.valueOf(json.writeValueAsString(trace(command.path("lsn").asLong()))))
+            if (command.string("op") == "doc_read") {
+                val reads = synchronized(this) {
+                    require(replica.lastApplied >= minIndex + 1) { "Replica behind requested position" }
+                    documents.reads()
+                }
+                return CompletableFuture.completedFuture(message(reads.use { it.read(command) }))
             }
-            val wait = command.path("wait_ms").asLong(0).coerceIn(0, 1_000)
-            if (wait > 0 && command.string("op") in setOf("doc_feed", "doc_status") && !documents.ready(command)) {
-                val waiter = Waiter(command, minIndex, CompletableFuture())
-                waiters += waiter
-                waitTimer.schedule({ expire(waiter) }, wait, TimeUnit.MILLISECONDS)
-                return waiter.future
-            }
-            CompletableFuture.completedFuture(Message.valueOf(json.writeValueAsString(staleRead(command, minIndex))))
+            synchronized(this) { staleQuery(command, minIndex) }
         } catch (failure: Exception) {
             CompletableFuture.failedFuture(IOException(failure.message, failure))
         }
+    }
+
+    private fun staleQuery(command: JsonNode, minIndex: Long): CompletableFuture<Message> {
+        if (command.string("op") == "doc_trace") return CompletableFuture.completedFuture(message(trace(command.path("lsn").asLong())))
+        val wait = command.path("wait_ms").asLong(0).coerceIn(0, 1_000)
+        if (wait > 0 && command.string("op") in setOf("doc_feed", "doc_status") && !documents.ready(command)) {
+            val waiter = Waiter(command, minIndex, CompletableFuture())
+            waiters += waiter
+            waitTimer.schedule({ expire(waiter) }, wait, TimeUnit.MILLISECONDS)
+            return waiter.future
+        }
+        return CompletableFuture.completedFuture(message(staleRead(command, minIndex)))
     }
 
     private fun staleRead(command: JsonNode, minIndex: Long): Map<String, Any?> = replica.consistentRead {

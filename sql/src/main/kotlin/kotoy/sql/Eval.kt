@@ -17,8 +17,11 @@ private val mapper = ObjectMapper()
 
 internal fun emptyObject(): ObjectNode = JsonNodeFactory.instance.objectNode()
 
-/** What an expression sees: the current item, the parameters, and the items of its group under GROUP BY or an aggregate. */
-internal class Scope(val doc: JsonNode, val parameters: Map<String, JsonNode>, val group: List<JsonNode>?)
+/**
+ * What an expression sees: the current item, the parameters, and, when a row of an aggregated query is
+ * projected, the value of every aggregate over the row's group.
+ */
+internal class Scope(val doc: JsonNode, val parameters: Map<String, JsonNode>, val aggregates: Map<Aggregate, JsonNode?>? = null)
 
 /**
  * Evaluates an expression. A Kotlin null is `undefined`: a missing property, an operation on the wrong
@@ -55,7 +58,7 @@ internal fun eval(expr: Expr, scope: Scope): JsonNode? = when (expr) {
         else BooleanNode.valueOf(like(value.textValue(), pattern.textValue()) != expr.negated)
     }
     is Call -> call(expr.name, expr.args.map { eval(it, scope) })
-    is Aggregate -> aggregate(expr, scope)
+    is Aggregate -> scope.aggregates?.get(expr)
     is ArrayExpr -> JsonNodeFactory.instance.arrayNode().apply {
         // Cosmos DB leaves undefined elements out of an array literal.
         expr.items.forEach { item -> eval(item, scope)?.let { add(it) } }
@@ -296,29 +299,76 @@ private inline fun textTest(args: List<JsonNode?>, test: (String, String, Boolea
 }
 
 /**
- * Aggregates over the items of the current group. COUNT counts defined values; SUM and AVG return
- * `undefined` when any defined value is not a number; MIN and MAX use the ORDER BY order.
+ * One aggregate over the items of a group, built item by item in a partition and merged in the driver.
+ * COUNT counts defined values; SUM and AVG are `undefined` once a defined value is not a number; MIN and
+ * MAX use the ORDER BY order and keep the first of equal values.
  */
-private fun aggregate(expr: Aggregate, scope: Scope): JsonNode? {
-    val group = scope.group ?: return null
-    val values = group.mapNotNull { eval(expr.arg, Scope(it, scope.parameters, null)) }
-    return when (expr.name) {
-        "COUNT" -> LongNode.valueOf(values.size.toLong())
-        "SUM", "AVG" -> {
-            if (values.any { !it.isNumber }) return null
-            if (expr.name == "AVG" && values.isEmpty()) return null
-            val integral = values.all { it.isIntegralNumber && it.canConvertToLong() }
-            val sum: JsonNode? = if (integral) {
-                try {
-                    LongNode.valueOf(values.fold(0L) { acc, v -> Math.addExact(acc, v.longValue()) })
-                } catch (_: ArithmeticException) {
-                    number(values.sumOf { it.doubleValue() })
-                }
-            } else number(values.sumOf { it.doubleValue() })
-            if (expr.name == "SUM") sum else sum?.let { number(it.doubleValue() / values.size) }
+internal class Accumulator(val name: String) {
+    private var count = 0L
+    private var notNumber = false
+    /** The sum while every value is an integer and nothing overflowed; null after that, when [approximate] holds it. */
+    private var exact: Long? = 0L
+    private var approximate = 0.0
+    private var extreme: JsonNode? = null
+
+    /** Adds one item's value of the argument; `undefined` (null) counts for nothing. */
+    fun add(value: JsonNode?) {
+        if (value == null) return
+        count++
+        when (name) {
+            "SUM", "AVG" -> if (!value.isNumber) notNumber = true else {
+                approximate += value.doubleValue()
+                exact = exact?.let { sum -> if (value.isIntegralNumber && value.canConvertToLong()) plus(sum, value.longValue()) else null }
+            }
+            "MIN", "MAX" -> keep(value)
         }
-        "MIN" -> values.minWithOrNull(::sortOrder)
-        "MAX" -> values.maxWithOrNull(::sortOrder)
+    }
+
+    /** Folds in the accumulator of items that come after this one's. */
+    fun merge(other: Accumulator) {
+        count += other.count
+        notNumber = notNumber || other.notNumber
+        exact = exact?.let { sum -> other.exact?.let { plus(sum, it) } }
+        approximate += other.approximate
+        other.extreme?.let(::keep)
+    }
+
+    private fun keep(value: JsonNode) {
+        val current = extreme
+        if (current == null || (name == "MIN" && sortOrder(value, current) < 0) || (name == "MAX" && sortOrder(value, current) > 0)) extreme = value
+    }
+
+    private fun plus(a: Long, b: Long): Long? = try { Math.addExact(a, b) } catch (_: ArithmeticException) { null }
+
+    fun result(): JsonNode? = when (name) {
+        "COUNT" -> LongNode.valueOf(count)
+        "SUM", "AVG" -> when {
+            notNumber || (name == "AVG" && count == 0L) -> null
+            else -> {
+                val sum = exact?.let(LongNode::valueOf) ?: number(approximate)
+                if (name == "SUM") sum else sum?.let { number(it.doubleValue() / count) }
+            }
+        }
+        "MIN", "MAX" -> extreme
         else -> null
+    }
+
+    fun toJson(): ObjectNode = emptyObject().apply {
+        put("n", count)
+        put("notNumber", notNumber)
+        exact?.let { put("exact", it) }
+        // As text, so that an infinite partial sum survives JSON.
+        put("approximate", approximate.toString())
+        extreme?.let { set<JsonNode>("extreme", it) }
+    }
+
+    companion object {
+        fun parse(name: String, node: JsonNode): Accumulator = Accumulator(name).apply {
+            count = node.path("n").asLong()
+            notNumber = node.path("notNumber").asBoolean()
+            exact = node.get("exact")?.takeIf { it.canConvertToLong() }?.longValue()
+            approximate = node.path("approximate").asText("0").toDoubleOrNull() ?: throw QueryException("Invalid partial aggregate")
+            extreme = node.get("extreme")
+        }
     }
 }

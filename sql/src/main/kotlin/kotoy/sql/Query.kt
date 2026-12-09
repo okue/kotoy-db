@@ -13,10 +13,11 @@ internal data class SelectItem(val expr: Expr, val name: String?)
  *
  *     SELECT c.id, c.total FROM c WHERE c.customerId = @customer AND c.total > 10 ORDER BY c.total DESC
  *
- * A query runs in two steps so that it can fan out over physical partitions: every partition keeps the
- * items that pass WHERE ([matches]), and the caller then sorts, groups, projects and pages the union
- * ([finish]). Values follow Cosmos DB: a missing property is `undefined`, not `null`, and a comparison
- * involving `undefined` is neither true nor false, so WHERE leaves the item out.
+ * A query fans out over physical partitions. Each partition scans its items, keeps those that pass WHERE
+ * ([matches]) and reduces them as far as it can on its own ([PartitionScan]); the driver merges the
+ * partitions' answers into rows and pages them ([QueryPager]). Values follow Cosmos DB: a missing property
+ * is `undefined`, not `null`, and a comparison involving `undefined` is neither true nor false, so WHERE
+ * leaves the item out.
  */
 class Query internal constructor(
     val text: String,
@@ -36,57 +37,56 @@ class Query internal constructor(
     /** Every @parameter the query mentions. */
     val parameterNames: Set<String>,
 ) {
-    private val aggregated = groupBy.isNotEmpty() || listOfNotNull(value).plus(items.orEmpty().map { it.expr }).any(::hasAggregate)
+    /** The aggregates in SELECT, each once; empty when the query has none. */
+    internal val aggregates: List<Aggregate> = buildList {
+        listOfNotNull(value).plus(items.orEmpty().map { it.expr }).forEach { collectAggregates(it, this) }
+    }.distinct()
+
+    /** How the query turns matches into rows, which decides what a partition can do on its own. */
+    val shape: QueryShape = when {
+        groupBy.isNotEmpty() || aggregates.isNotEmpty() -> QueryShape.AGGREGATE
+        distinct -> QueryShape.DISTINCT
+        orderBy.isNotEmpty() -> QueryShape.ORDERED
+        else -> QueryShape.STREAM
+    }
 
     /** Whether [doc] passes WHERE. Unknown parameters count as `undefined`. */
     fun matches(doc: JsonNode, parameters: Map<String, JsonNode>): Boolean =
-        where == null || truth(eval(where, Scope(doc, parameters, null))) == true
+        where == null || truth(eval(where, Scope(doc, parameters))) == true
+
+    /** The ORDER BY values of [doc]. */
+    internal fun orderValues(doc: JsonNode, parameters: Map<String, JsonNode>): List<JsonNode?> =
+        orderBy.map { (expr, _) -> eval(expr, Scope(doc, parameters)) }
+
+    /** Compares ORDER BY values in the query's directions. */
+    internal fun compareOrder(a: List<JsonNode?>, b: List<JsonNode?>): Int {
+        for ((i, order) in orderBy.withIndex()) {
+            val byValue = sortOrder(a[i], b[i])
+            if (byValue != 0) return if (order.second) -byValue else byValue
+        }
+        return 0
+    }
 
     /**
-     * How many matches one partition needs to return, when the result keeps only the first rows of an
-     * unordered stream; null when every match matters (ORDER BY, aggregates or DISTINCT).
+     * The order of the result: ORDER BY, then partition, then item key. Matches that tie on ORDER BY so
+     * come in the order an unsorted query reads the partitions.
      */
-    val partitionLimit: Int?
-        get() {
-            if (orderBy.isNotEmpty() || aggregated || distinct) return null
-            val paged = limit?.let { (offset ?: 0) + it }
-            val first = listOfNotNull(top, paged).minOrNull() ?: return null
-            return first.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        }
-
-    /** Sorts, groups, projects and pages the items that passed WHERE in every partition asked. */
-    fun finish(matched: List<JsonNode>, parameters: Map<String, JsonNode>): List<JsonNode> {
-        val rows = if (aggregated) {
-            val groups = LinkedHashMap<String, MutableList<JsonNode>>()
-            if (groupBy.isEmpty()) groups[""] = matched.toMutableList()
-            for (doc in matched) {
-                if (groupBy.isEmpty()) break
-                val key = groupBy.map { eval(it, Scope(doc, parameters, null)) }
-                groups.getOrPut(canonical(key)) { mutableListOf() }.add(doc)
-            }
-            // An aggregate without GROUP BY returns one row even for no items: COUNT is 0.
-            groups.values.mapNotNull { group -> project(Scope(group.firstOrNull() ?: emptyObject(), parameters, group)) }
-        } else {
-            val sorted = if (orderBy.isEmpty()) matched else matched.sortedWith(ordering(parameters))
-            sorted.mapNotNull { project(Scope(it, parameters, null)) }
-        }
-        var result: List<JsonNode> = rows
-        if (distinct) result = result.distinctBy { canonical(listOf(it)) }
-        offset?.let { result = result.drop(it.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()) }
-        limit?.let { result = result.take(it.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()) }
-        top?.let { result = result.take(it.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()) }
-        return result
+    internal val ranking: Comparator<Ranked> = Comparator { a, b ->
+        compareOrder(a.values, b.values).takeIf { it != 0 } ?: a.partition.compareTo(b.partition).takeIf { it != 0 } ?: a.key.compareTo(b.key)
     }
 
-    private fun ordering(parameters: Map<String, JsonNode>): Comparator<JsonNode> = Comparator { a, b ->
-        for ((expr, descending) in orderBy) {
-            val order = sortOrder(eval(expr, Scope(a, parameters, null)), eval(expr, Scope(b, parameters, null)))
-            if (order != 0) return@Comparator if (descending) -order else order
-        }
-        0
-    }
+    /** The row [doc] gives, or null when SELECT VALUE yields `undefined`, which Cosmos DB leaves out. Not for aggregates. */
+    internal fun row(doc: JsonNode, parameters: Map<String, JsonNode>): JsonNode? = project(Scope(doc, parameters))
 
-    /** One output row, or null when SELECT VALUE yields `undefined`, which Cosmos DB leaves out. */
+    /** The GROUP BY key of [doc], equal for equal values; one key for every item without GROUP BY. */
+    internal fun groupKey(doc: JsonNode, parameters: Map<String, JsonNode>): String =
+        if (groupBy.isEmpty()) "" else canonical(groupBy.map { eval(it, Scope(doc, parameters)) })
+
+    /** A group's row, from its first item and the results of [aggregates] in that order; null if SELECT VALUE is `undefined`. */
+    internal fun groupRow(first: JsonNode, parameters: Map<String, JsonNode>, results: List<JsonNode?>): JsonNode? =
+        project(Scope(first, parameters, aggregates.zip(results).toMap()))
+
+    /** One output row, or null when SELECT VALUE yields `undefined`. */
     private fun project(scope: Scope): JsonNode? {
         if (value != null) return eval(value, scope)
         val selected = items ?: return scope.doc
@@ -187,6 +187,22 @@ class Query internal constructor(
 
 /** Values in an index scan from [low] to [high], both included; a null end is open within the other end's type. */
 class IndexRange(val low: JsonNode?, val high: JsonNode?)
+
+private fun collectAggregates(expr: Expr, into: MutableList<Aggregate>) {
+    when (expr) {
+        is Aggregate -> into += expr
+        is Member -> { collectAggregates(expr.target, into); collectAggregates(expr.key, into) }
+        is Unary -> collectAggregates(expr.operand, into)
+        is Binary -> { collectAggregates(expr.left, into); collectAggregates(expr.right, into) }
+        is InList -> { collectAggregates(expr.value, into); expr.options.forEach { collectAggregates(it, into) } }
+        is Between -> listOf(expr.value, expr.low, expr.high).forEach { collectAggregates(it, into) }
+        is Like -> { collectAggregates(expr.value, into); collectAggregates(expr.pattern, into) }
+        is Call -> expr.args.forEach { collectAggregates(it, into) }
+        is ArrayExpr -> expr.items.forEach { collectAggregates(it, into) }
+        is ObjectExpr -> expr.fields.forEach { collectAggregates(it.second, into) }
+        is Literal, is Param, Doc -> {}
+    }
+}
 
 private fun flipped(op: String) = when (op) {
     "<" -> ">"

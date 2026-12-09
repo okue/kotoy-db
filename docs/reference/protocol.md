@@ -5,7 +5,7 @@
 ```text
 ← {"ready":true}                                       起動したとき
 → {"op":"read","container":"orders","id":"o1","partition_key":"c1"}
-← {"result":{"item":{...},"lsn":7,"member":2,"session":{"0":7}}}
+← {"result":{"item":{...},"lsn":7,"epoch":0,"member":2,"session":{"0":{"epoch":0,"lsn":7}}}}
 → {"op":"read","container":"nope","id":"o1","partition_key":"c1"}
 ← {"error":"Unknown container nope"}
 ```
@@ -30,13 +30,13 @@
 - **`ops`:** `{"op": "create" | "upsert" | "replace" | "delete", "doc" | "id", "if_match"}` の配列。全操作が `partition_key` と同じパーティションキーを持つ。
 
 ```json
-{"status": "ok", "lsn": 42, "items": [{"id": "o1", "customerId": "c1", "total": 30, "_lsn": 42, "_ts": 1796677254223}], "session": {"0": 42}}
+{"status": "ok", "lsn": 42, "epoch": 0, "items": [{"id": "o1", "customerId": "c1", "total": 30, "_lsn": 42, "_ts": 1796677254223}], "session": {"0": {"epoch": 0, "lsn": 42}}}
 {"status": "precondition_failed", "results": ["precondition_failed"], "lag": null}
 ```
 
 | `status` | 意味 |
 | --- | --- |
-| `ok` | 確定した。`lsn` は書き込みの LSN、`items` は操作ごとに書いたアイテム（削除は `null`） |
+| `ok` | 確定した。`lsn` は書き込みの LSN、`epoch` は書き込んだときの epoch、`items` は操作ごとに書いたアイテム（削除は `null`） |
 | `conflict` | `create` の対象がすでにある |
 | `not_found` | `replace`・`delete` の対象がない |
 | `precondition_failed` | `if_match` が対象の `_lsn` と違う |
@@ -50,18 +50,20 @@
 
 | `op` | 必須の引数 | 任意の引数 | 結果 |
 | --- | --- | --- | --- |
-| `read` | `container`、`id`、`partition_key` | `consistency`、`member` | `{"item": アイテム or null, "lsn", "member", "session"}` |
-| `read_partition` | `container`、`partition_key` | `consistency`、`member` | `{"items": [...], "lsn", "member", "session"}`。`id` 順 |
-| `query` | `container`、`query` | `parameters`、`partition_key`、`consistency`、`member` | `{"items", "partitionKey", "partitions", "members", "indexes", "scanned", "session"}` |
+| `read` | `container`、`id`、`partition_key` | `consistency`、`member` | `{"item": アイテム or null, "lsn", "epoch", "member", "session"}` |
+| `read_partition` | `container`、`partition_key` | `consistency`、`member` | `{"items": [...], "lsn", "epoch", "member", "session"}`。`id` 順 |
+| `query` | `container`、`query` | `parameters`、`partition_key`、`consistency`、`member`、`max_item_count`、`continuation` | `{"items", "continuation", "partitionKey", "partitions", "members", "indexes", "scanned", "requests", "session"}` |
 
 - **`consistency`:** アカウントのレベル以下。省くとアカウントのレベル。
 - **`member`:** Consistent prefix と Eventual で読むメンバー（そのリージョンのメンバー番号）。応答しなければ次のメンバーを試す。
-- **`lsn`:** どの LSN の状態を読んだか。
+- **`lsn`・`epoch`:** どの LSN の状態を読んだか。強制フェイルオーバーの後は、同じ LSN が epoch ごとに別の書き込みを指すことがある。epoch e の履歴は、epoch e-1 の履歴の e の開始 LSN までと、その後に e で書いた分である。[強制フェイルオーバーと取り消し](../architecture/multi-region.md#強制フェイルオーバーと取り消し)
 - **`member`（結果）:** 答えたメンバーの番号。
 - **`parameters`:** `[{"name": "@x", "value": 1}]` か `{"@x": 1}`。名前は `@` で始まる。
 - **`partitionKey`（結果）:** 1つの論理パーティションに絞れたときの値。絞れなければ `null`。
-- **`partitions`・`members`（結果）:** 問い合わせた物理パーティションごとに、読んだ LSN と答えたメンバー。
-- **`indexes`・`scanned`（結果）:** 物理パーティションごとに、使ったインデックスのパス（使わなければ `null`）と、読んだアイテムの数。
+- **`partitions`・`members`（結果）:** このページで読んだ物理パーティションごとに、最後の要求が読んだ LSN と答えたメンバー。並べ替えのないクエリは、ページが埋まると残りのパーティションを読まない。
+- **`indexes`・`scanned`・`requests`（結果）:** 物理パーティションごとに、使ったインデックスのパス（使わなければ `null`）、読んだアイテムの数、メンバーへの要求の数。メンバーは1回に最大 1,000 件を読むので、それより多いパーティションは要求が増える。
+- **`max_item_count`:** 1ページの行数の上限。正の整数。省くと全部の行を1ページで返す。
+- **`continuation`:** 前のページの応答の `continuation`。そのページの続きを返す。結果の `continuation` は次のページのトークンで、最後のページでは `null`。同じ `container`・`query`・`parameters`・`partition_key` の要求にだけ渡せる。
 
 SQL の構文は [SQL クエリ](../guides/sql.md)、実行の流れは[クエリの実行](../architecture/query.md)にあります。
 
@@ -69,8 +71,8 @@ SQL の構文は [SQL クエリ](../guides/sql.md)、実行の流れは[クエ�
 
 | `op` | 引数 | 結果 |
 | --- | --- | --- |
-| `session` | — | セッショントークン `{"物理パーティション番号": LSN}` |
-| `set_session` | `token` | 渡したトークンと今のトークンの大きい方にそろえ、結果のトークンを返す |
+| `session` | — | セッショントークン `{"物理パーティション番号": {"epoch", "lsn"}}`。書いた・読んだ最大の epoch と LSN |
+| `set_session` | `token` | 渡したトークンと今のトークンを、epoch と LSN それぞれの大きい方にそろえ、結果のトークンを返す |
 | `clear_session` | — | トークンを空にして返す |
 | `status` | — | 物理パーティションごとに `{リージョン: {"lsn", "global", "mode", "acks", "applied", "epoch", "fenced", "feedStart", "lost"}}` の配列。答えないリージョンは `{"error": …}`。項目は[状態を確認する](../guides/python.md#状態を確認する) |
 | `ready` | `timeout_ms`（既定 60000） | 全リージョンの全グループにリーダーが立つまで待ち、`{"ready": true}` |

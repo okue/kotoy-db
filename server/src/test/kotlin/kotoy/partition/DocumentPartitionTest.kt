@@ -2,6 +2,7 @@ package kotoy.partition
 
 import kotoy.topology.json
 import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.node.ObjectNode
 import kotoy.storage.Mutation
 import kotoy.storage.MutationBatch
 import kotoy.storage.RocksReplica
@@ -41,9 +42,9 @@ class DocumentPartitionTest {
             }, epoch))
         }
 
-        fun query(prefix: String, text: String, parameters: Map<String, Any> = emptyMap()) =
+        fun query(prefix: String, text: String, parameters: Map<String, Any> = emptyMap(), more: ObjectNode.() -> Unit = {}) =
             partition.staleRead(json.createObjectNode().put("op", "doc_read").put("prefix", prefix).put("query", text)
-                .also { it.set<JsonNode>("parameters", json.valueToTree(parameters)) })
+                .also { it.set<JsonNode>("parameters", json.valueToTree(parameters)) }.apply(more))
 
         fun ack(region: String, lsn: Long, regions: List<String> = listOf("osaka", "virginia")) =
             partition.ack(++position, ReplicatedCommand.DocAck(region, lsn, regions))
@@ -62,6 +63,44 @@ class DocumentPartitionTest {
     }
 
     private fun create(key: String, body: String) = DocOp("create", key, body, null)
+
+    /** The ids a query reply returned, in order. */
+    private fun ids(reply: Map<String, Any?>) = (reply["result"] as JsonNode).path("items").map { it[0].textValue().substringAfterLast('\u0000') }
+
+    @Test fun aQueryScanStopsAtItsScanLimitAndResumesFromNext() = Replica(PartitionOptions(mapOf("orders" to listOf("/status")))).use { r ->
+        for (i in 1..7) {
+            val status = if (i % 2 == 0) "paid" else "open"
+            r.write(create("orders\u0000c1\u0000o$i", """{"id":"o$i","status":"$status"}"""), regions = emptyList())
+        }
+        r.write(create("orders\u0000c2\u0000x1", """{"id":"x1","status":"open"}"""), regions = emptyList())
+
+        /** Every id the query returns, asking two entries at a time, and how many requests that took. */
+        fun all(prefix: String, text: String): Pair<List<String>, Int> {
+            val found = ArrayList<String>()
+            var after: JsonNode? = null
+            var requests = 0
+            do {
+                val reply = r.query(prefix, text) { put("scan_limit", 2); after?.let { set<JsonNode>("after", it) } }
+                requests++
+                found += ids(reply)
+                after = reply["next"]?.let { json.valueToTree<JsonNode>(it) }
+            } while (after != null)
+            return found to requests
+        }
+        assertEquals(listOf("o1", "o2", "o3", "o4", "o5", "o6", "o7", "x1") to 4, all("orders\u0000", "SELECT * FROM c"))
+        // Through the index, the scan follows the index: the values in order, then the keys.
+        assertEquals(listOf("o1", "o3", "o5", "o7", "x1", "o2", "o4", "o6") to 4, all("orders\u0000", "SELECT * FROM c WHERE c.status IN ('paid', 'open', 'open')"))
+        // Index entries of other logical partitions count against the limit but are not read.
+        assertEquals(listOf("o1", "o3", "o5", "o7") to 3, all("orders\u0000c1\u0000", "SELECT * FROM c WHERE c.status = 'open'"))
+
+        // A limit stops the scan at the match that reaches it.
+        val first = r.query("orders\u0000", "SELECT * FROM c WHERE c.status = 'paid'") { put("limit", 1) }
+        assertEquals(listOf("o2"), ids(first))
+        assertEquals(mapOf("index" to "/status", "key" to "orders\u0000/status\u00004paid\u0000orders\u0000c1\u0000o2"), first["next"])
+        // A position through an index the member no longer has cannot resume; the reply says so instead of throwing.
+        val gone = r.query("orders\u0000", "SELECT * FROM c") { putObject("after").put("index", "/total").put("key", "x") }
+        assertEquals(true, (gone["error"] as String).contains("/total"))
+    }
 
     @Test fun writesNumberSuccessfulBatchesAndCheckConditions() = Replica().use { r ->
         val first = UUID.randomUUID()
@@ -207,6 +246,52 @@ class DocumentPartitionTest {
         }
     }
 
+    @Test fun aRegionBehindTheNewWriteRegionKeepsItsLsnAndPullsTheRestFromIt() = Replica().use { tokyo ->
+        Replica().use { osaka ->
+            Replica().use { virginia ->
+                tokyo.write(create("a", """{"id":"a"}"""))
+                tokyo.write(create("b", """{"id":"b"}"""))
+                osaka.pull(tokyo)
+                virginia.pull(tokyo, upTo = 1)
+
+                // tokyo is cut off; osaka, the furthest along, takes over at LSN 2. virginia has only LSN 1.
+                assertEquals(2L, osaka.epoch(1, "osaka", 0, "writer")["start"])
+                assertEquals(0L, virginia.epoch(1, "osaka", 2, "replica")["undone"])
+                assertEquals(1L, virginia.partition.lsn)
+                osaka.write(create("c", """{"id":"c"}"""), epoch = 1)
+                // virginia pulls LSN 2, written in epoch 0, and then epoch 1's LSN 3 from osaka.
+                assertEquals("ok", virginia.pull(osaka, epoch = 1)["status"])
+                assertEquals(3L, virginia.partition.lsn)
+                assertEquals("""{"id":"b","_lsn":2,"_ts":1000}""", virginia.store.get("b"))
+            }
+        }
+    }
+
+    @Test fun twoFailoversThatUndoTheSameLsnKeepBothUndoneWrites() = Replica().use { tokyo ->
+        Replica().use { osaka ->
+            tokyo.write(create("a", """{"id":"a"}"""))
+            osaka.pull(tokyo)
+            tokyo.write(create("b", """{"id":"b"}"""))
+            // Epoch 1 starts in osaka at LSN 1: tokyo undoes its LSN 2 and takes osaka's LSN 2.
+            osaka.epoch(1, "osaka", 0, "writer")
+            tokyo.epoch(1, "osaka", 1, "replica")
+            osaka.write(create("c", """{"id":"c"}"""), epoch = 1)
+            tokyo.pull(osaka, epoch = 1)
+            // Epoch 2 starts elsewhere at LSN 1 again: tokyo undoes osaka's LSN 2 as well.
+            assertEquals(1L, tokyo.epoch(2, "virginia", 1, "replica")["undone"])
+
+            fun lost(after: String? = null) = (tokyo.partition.staleRead(json.createObjectNode().put("op", "doc_lost")
+                .put("limit", 1).put("after", after))["entries"] as List<*>).map { it as JsonNode }
+            val first = lost().single()
+            val second = lost(first.path("cursor").textValue()).single()
+            assertEquals(listOf(2L, 0L, 1L, "b"), listOf(first.path("lsn").asLong(), first.path("epoch").asLong(),
+                first.path("undoneInEpoch").asLong(), first.path("writes").fieldNames().next()))
+            assertEquals(listOf(2L, 1L, 2L, "c"), listOf(second.path("lsn").asLong(), second.path("epoch").asLong(),
+                second.path("undoneInEpoch").asLong(), second.path("writes").fieldNames().next()))
+            assertEquals(emptyList<JsonNode>(), lost(second.path("cursor").textValue()))
+        }
+    }
+
     @Test fun aPlannedFailoverFencesWritesUntilTheNextEpoch() = Replica().use { tokyo ->
         Replica().use { osaka ->
             tokyo.write(create("a", """{"id":"a"}"""))
@@ -229,7 +314,6 @@ class DocumentPartitionTest {
         r.write(create(key("o3"), """{"id":"o3","status":"open","total":80}"""), regions = emptyList())
         r.write(create(key("o4"), """{"id":"o4","total":"n/a"}"""), regions = emptyList())
         val prefix = "orders\u0000"
-        fun ids(reply: Map<String, Any?>) = (reply["items"] as Map<*, *>).keys.map { (it as String).substringAfterLast('\u0000') }
 
         val open = r.query(prefix, "SELECT * FROM c WHERE c.status = 'open'")
         assertEquals(listOf("o1", "o3"), ids(open))

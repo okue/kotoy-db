@@ -29,6 +29,8 @@ private val OPERATIONS = setOf("create", "upsert", "replace", "delete", "batch",
     "session", "clear_session")
 
 private const val MAX_BODY = 512 * 1024
+/** The most undone writes one /api/lost reply lists. */
+private const val MAX_LOST = 10_000
 
 private val ACTIONS = setOf("stop", "start", "pause", "resume")
 
@@ -169,17 +171,25 @@ internal class Console(private val topologies: TopologySource, private val contr
         }
     }.map { it.get() }
 
-    /** Writes a forced failover undid in one region, newest last. */
+    /** Writes forced failovers undid in one region, by the failover that undid them and then by LSN. */
     fun lost(partition: Int, region: String): Map<String, Any?> {
         require(partition in topology.partitions.indices) { "Unknown partition $partition" }
         require(region in topology.regions) { "Unknown region $region" }
-        val request = json.createObjectNode().put("op", "doc_lost").put("limit", 100)
         for (member in topology.members(region)) {
             try {
-                val reply = probe(partition, region).readMember(request, member)
-                return mapOf("member" to member, "entries" to reply.path("entries").map { node ->
-                    entry(node) + mapOf("epoch" to node.path("epoch").asLong(), "undoneInEpoch" to node.path("undoneInEpoch").asLong())
-                })
+                // Every undone write, oldest failover first, a page at a time.
+                val entries = ArrayList<Map<String, Any?>>()
+                var after: String? = null
+                while (entries.size < MAX_LOST) {
+                    val request = json.createObjectNode().put("op", "doc_lost").put("limit", 500).put("after", after)
+                    val page = probe(partition, region).readMember(request, member).path("entries")
+                    page.forEach { node ->
+                        entries += entry(node) + mapOf("epoch" to node.path("epoch").asLong(), "undoneInEpoch" to node.path("undoneInEpoch").asLong())
+                    }
+                    if (page.size() < 500) break
+                    after = page.last().path("cursor").textValue()
+                }
+                return mapOf("member" to member, "entries" to entries)
             } catch (_: IOException) {
                 // Try the next member.
             }

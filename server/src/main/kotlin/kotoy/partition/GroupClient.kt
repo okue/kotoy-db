@@ -63,10 +63,17 @@ internal class GroupClient(
         return node
     }
 
-    /** Orders the command through the group's log and returns the leader's reply. */
+    /**
+     * Orders the command through the group's log and returns the leader's reply. A read answered by a member
+     * that did not read it ([UNANSWERED], see there) goes into the log again, as a new request.
+     */
     fun submit(command: JsonNode): JsonNode {
         reach()
-        return result(client.io().send(Message.valueOf(command.toString())))
+        repeat(3) {
+            val reply = result(client.io().send(Message.valueOf(command.toString())))
+            if (!reply.path(UNANSWERED).asBoolean()) return reply
+        }
+        throw IOException("No member answered the read")
     }
 
     /** Asks one member to answer from its applied state without contacting the leader. */

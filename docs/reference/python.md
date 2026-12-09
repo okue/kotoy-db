@@ -3,19 +3,19 @@
 `python/kotoydb` は標準ライブラリーだけで動きます。`PYTHONPATH=python` で読み込みます。使い方は [Python から読み書きする](../guides/python.md)にあります。
 
 ```python
-from kotoydb import Account, Client, KotoyError, LEVELS, LocalAccount, WriteRejectedError
+from kotoydb import Account, Client, KotoyError, LEVELS, LocalAccount, QueryPage, WriteRejectedError
 ```
 
 ## Client
 
-`Client(topology, region, *, member=None, token=None, executable=None)`
+`Client(topology, region, *, member=None, token=None, executable=None, environment=None)`
 
-1つのリージョンの1セッション。`with` で入ると `kotoy driver` を子プロセスとして起動し、抜けると止めます。要求はロックで1件ずつ送ります。`topology` は `topology.json` のパスか、コントロールプレーンの URL（`http://ctl:8080/`）です。`token` はコントロールプレーンのトークンで、省くと環境変数 `KOTOY_TOKEN` を使います。
+1つのリージョンの1セッション。`with` で入ると `kotoy driver` を子プロセスとして起動し、抜けると止めます。要求はロックで1件ずつ送ります。`topology` は `topology.json` のパスか、コントロールプレーンの URL（`http://ctl:8080/`）です。`token` はコントロールプレーンのトークンで、省くと環境変数 `KOTOY_TOKEN` を使います。`environment` は、ドライバーのプロセスに足す環境変数（`{"KOTOY_FAULTS": パス}` など）です。
 
 | メンバー | 内容 |
 | --- | --- |
 | `container(name)` | `Container` を返す |
-| `session_token` | セッショントークン `{"0": 42, ...}`。代入すると、今のトークンと大きい方にそろえる |
+| `session_token` | セッショントークン `{"0": {"epoch": 0, "lsn": 42}, ...}`。代入すると、今のトークンと epoch・LSN それぞれの大きい方にそろえる |
 | `clear_session()` | セッショントークンを空にする |
 | `status()` | 物理パーティションごとに `{リージョン: 状態}` のリスト。[状態を確認する](../guides/python.md#状態を確認する) |
 | `wait_ready(timeout=60)` | 全リージョンの全グループにリーダーが立つまで待つ |
@@ -33,13 +33,15 @@ from kotoydb import Account, Client, KotoyError, LEVELS, LocalAccount, WriteReje
 | `delete_item(id, partition_key, *, if_match=None, request_id=None)` | `None` |
 | `read_item(id, partition_key, *, consistency=None)` | アイテムか `None` |
 | `read_partition(partition_key, *, consistency=None)` | 論理パーティションの全アイテム（`id` 順） |
-| `query_items(query, *, parameters=None, partition_key=None, consistency=None)` | 結果のリスト |
+| `query_items(query, *, parameters=None, partition_key=None, consistency=None, max_item_count=None)` | 結果のリスト。`max_item_count` を渡すと、その件数ずつの要求で読んでつなぐ |
+| `query_pages(query, *, max_item_count=None, continuation=None, parameters=None, partition_key=None, consistency=None)` | `QueryPage` を順に返すジェネレーター。`continuation` を渡すと、そのページの続きから |
 | `batch(partition_key, *, request_id=None)` | `Batch` を渡すコンテキストマネージャー。抜けるときに確定する |
 
 - **`request_id`:** UUID か文字列。省くと毎回新しく作ります。
 - **`if_match`:** 読んだアイテムの `_lsn`。
 - **`consistency`:** `LEVELS` の1つで、アカウントのレベル以下。
 - **`parameters`:** `{"@min": 10}` か `[{"name": "@min", "value": 10}]`。
+- **`QueryPage`:** 1ページの行のリスト（`list` のサブクラス）。`continuation` 属性に次のページのトークンを持ち、最後のページでは `None`。[結果をページに分けて受け取る](../guides/sql.md#結果をページに分けて受け取る)
 
 書き込みが拒否されると `WriteRejectedError`、要求が失敗すると `KotoyError` が発生します。
 
@@ -91,9 +93,9 @@ from kotoydb import Account, Client, KotoyError, LEVELS, LocalAccount, WriteReje
 
 ## LocalAccount
 
-`LocalAccount(directory, *, regions=("tokyo", "osaka"), write_region=None, write_regions=None, partitions=2, members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0), throttle_timeout_ms=10000, strong_timeout_ms=10000, auto_failover=None, feed_retention=1000, snapshot_entries=10000, console_port=0, token=None, executable=None)`
+`LocalAccount(directory, *, regions=("tokyo", "osaka"), write_region=None, write_regions=None, partitions=2, members=3, consistency="session", rtt_ms=None, containers=None, bounded_staleness=(100, 5.0), throttle_timeout_ms=10000, strong_timeout_ms=10000, auto_failover=None, feed_retention=1000, snapshot_entries=10000, console_port=0, token=None, executable=None, faults=False)`
 
-`Account` のサブクラスです。`topology.json` を書き出し、`kotoy start` でアカウントを起動します。全メンバーはループバックで待ち受けます。`token` を渡すか `KOTOY_TOKEN` があると、コンソールの API はトークンを求めます。引数の意味は[構成を選んで起動する](../guides/README.md#localaccount-の引数)にあります。`containers` の値は、パーティションキーのパス（`"/customerId"`）か、`{"partitionKey": "/customerId", "indexes": ["/status"]}` です。`auto_failover` は自動フェイルオーバーまでの秒数です。`with` で入ると `start()`、抜けると `stop()` を呼びます。
+`Account` のサブクラスです。`topology.json` を書き出し、`kotoy start` でアカウントを起動します。全メンバーはループバックで待ち受けます。`token` を渡すか `KOTOY_TOKEN` があると、コンソールの API はトークンを求めます。引数の意味は[構成を選んで起動する](../guides/README.md#localaccount-の引数)にあります。`containers` の値は、パーティションキーのパス（`"/customerId"`）か、`{"partitionKey": "/customerId", "indexes": ["/status"]}` です。`auto_failover` は自動フェイルオーバーまでの秒数です。`faults=True` なら、メンバー・コンソール・クライアントのドライバーの全プロセスが `DIRECTORY/faults.json` を見るので（[ネットワーク分断の注入](cli.md#ネットワーク分断の注入)）、`isolate()` と `heal()` で通信を止められます。`with` で入ると `start()`、抜けると `stop()` を呼びます。
 
 | メンバー | 内容 |
 | --- | --- |
@@ -105,6 +107,8 @@ from kotoydb import Account, Client, KotoyError, LEVELS, LocalAccount, WriteReje
 | `pause_node(region, member)` | SIGSTOP で凍結する |
 | `resume_node(region, member)` | SIGCONT で再開する |
 | `node_states()` | `{"tokyo/1": "running" \| "paused" \| "stopped", ...}` |
+| `isolate(region)` | そのリージョンと、ほかのリージョン・コンソール（コントロールプレーン、サイト名 `control`）の間の通信を止める。`faults=True` のときだけ |
+| `heal()` | `isolate()` で止めた通信を戻す |
 | `console()` | Web コンソールの URL を返す |
 | `topology(name="topology.json", **changes)` | 設定を書き出してパスを返す。`changes` で項目を上書きした別ファイルを作れる |
 | `write_region(partition=0)` | その物理パーティションのいまの書き込みリージョン（`topology.json` を直接読むので、止まっていても使える） |
@@ -116,7 +120,7 @@ from kotoydb import Account, Client, KotoyError, LEVELS, LocalAccount, WriteReje
 | `replace_member(region, member)` | 新しいメンバーを追加してから `member` を外す。新しい番号を返す |
 | `snapshot()` | 全メンバーにスナップショットを作らせる。メンバーごとのスナップショット位置のリストを返す |
 | `events()` | コントロールプレーンの出来事（フェイルオーバー、復帰、メンバーの変更）。古い順 |
-| `lost_writes(partition, region)` | 強制フェイルオーバーでそのリージョンが取り消した書き込み |
+| `lost_writes(partition, region)` | 強制フェイルオーバーでそのリージョンが取り消した書き込み。取り消したフェイルオーバーの順、その中は LSN 順。最大 10,000 件 |
 | `path`・`spec`・`regions`・`members`・`binary` | 設定ファイルのパス、作成時の設定、リージョン、作成時のメンバー数、`kotoy` の場所 |
 
 `stop_node` などのメンバーの操作、フェイルオーバー、メンバーの変更は、`kotoy start` の HTTP API（`/api/processes`、`/api/failover`、`/api/members` など）を呼びます。失敗すると `KotoyError` を送出します（止まっているメンバーの一時停止など）。
@@ -127,6 +131,6 @@ from kotoydb import Account, Client, KotoyError, LEVELS, LocalAccount, WriteReje
 
 | 関数 | 内容 |
 | --- | --- |
-| `run(account, *, duration=20.0, nemesis="none", interval=3.0, clients_per_region=1, keys=4, seed=None, ...)` | 各リージョンのクライアントで読み書きし、障害を注入して、履歴を返す。`nemesis` は `none`、`kill`、`pause`、`region`、`mixed` |
-| `check(history, consistency, *, bound_versions=None)` | 履歴をレベルの約束で検査した結果 |
+| `run(account, *, duration=20.0, nemesis="none", interval=3.0, clients_per_region=1, keys=4, seed=None, ...)` | 各リージョンのクライアントで読み書きし、障害を注入して、履歴を返す。`nemesis` は `none`、`kill`、`pause`、`region`、`partition`、`mixed`。`partition` と `mixed` には `LocalAccount(faults=True)` が要る |
+| `check(history, consistency, *, bound_versions=None)` | 履歴をレベルの約束で検査した結果。フェイルオーバーごとに取り消した確定済みの書き込み（`failovers`）も含む |
 | `format_report(result)` | 検査結果の表 |

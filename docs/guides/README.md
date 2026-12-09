@@ -102,6 +102,7 @@ with LocalAccount("./multi", regions=("tokyo", "osaka", "virginia"), partitions=
 | `console_port` | `0` | Web コンソールのポート（`127.0.0.1`）。`0` は空いているポート |
 | `token` | なし | コンソールの API に求めるトークン。省くと環境変数 `KOTOY_TOKEN`。どちらもなければ求めない |
 | `executable` | 下記 | `kotoy` コマンドの場所 |
+| `faults` | `False` | `True` なら全プロセスが `directory/faults.json` を見て、`isolate(region)` と `heal()` でリージョンを切り離せる（[ネットワーク分断の注入](../reference/cli.md#ネットワーク分断の注入)） |
 
 - **`kotoy` の場所:** `executable`、環境変数 `KOTOY_BIN`、`PATH` 上の `kotoy`、`server/build/install/kotoy/bin/kotoy` の順に探します。
 - **開き直し:** `directory` に `topology.json` があれば、その設定で開きます。このとき `regions` や `members` などの引数は使いません。書き込みリージョンとメンバーは、止めずに変えられます（`failover`、`add_member` など）。リージョンやパーティションの数を変えるには、新しいディレクトリーで作り直します。

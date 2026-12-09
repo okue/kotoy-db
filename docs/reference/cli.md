@@ -149,7 +149,7 @@ flowchart LR
 | `GET /api/events` | コントロールプレーンの出来事（`failover`、`failover_failed`、`resumed`、`unfenced`、`rejoined`、`member_pending`、`member_added`、`member_removed`）の直近 200 件。Raft のログで複製するので、再起動しても残る |
 | `POST /api/lease` | `{"partition", "region", "epoch"}`。書き込みリージョンのメンバーがリースを求める。`{"granted", "ms", "writer", "epoch"}` を返す。構成がそのリージョンとその epoch を書き込みリージョンとしていて、自動フェイルオーバーが有効なときだけ `granted` |
 | `POST /api/snapshot` | 全グループの全メンバーに、いまスナップショットを作らせる。メンバーごとのスナップショット位置を返す |
-| `GET /api/lost?partition=&region=` | 強制フェイルオーバーでそのリージョンが取り消した書き込み（LSN、epoch、アイテム） |
+| `GET /api/lost?partition=&region=` | 強制フェイルオーバーでそのリージョンが取り消した書き込み（LSN、書き込んだ epoch、取り消した epoch、アイテム）。取り消したフェイルオーバーの順、その中は LSN 順。最大 10,000 件 |
 
 POST は `Content-Type: application/json` だけを受け付け（それ以外は 415）、本文は 512 KiB までです。トークンを求めるときは、すべての API に `Authorization: Bearer <トークン>` が要ります（[トークン](#トークン)）。
 

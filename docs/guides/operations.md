@@ -50,6 +50,8 @@ with LocalAccount("./multi", regions=("tokyo", "osaka"), partitions=2) as accoun
 | Bounded staleness | 移動先に届いていなかった分。最大で K 版・T 秒 |
 | Session・Consistent prefix・Eventual | 移動先に届いていなかった分。上限はない。リースを使うアカウントで書き込みリージョンが切り離されたときは、切り離された時点で届いていなかった分と、リースが切れるまでに受け付けた分 |
 
+書き込みリージョンを切り離して自動フェイルオーバーを起こし、取り消された件数を測った結果は、[分断とフェイルオーバーの検査結果](../architecture/multi-region.md#分断とフェイルオーバーの検査結果)にあります。
+
 旧書き込みリージョンが戻ると、コントロールプレーンがそれを複製先に切り替えます。そのときに取り消した書き込みは `lost/` に残り、読み出せます。
 
 ```python

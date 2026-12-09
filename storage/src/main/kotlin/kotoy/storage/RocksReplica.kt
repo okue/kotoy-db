@@ -5,13 +5,17 @@ import org.rocksdb.ColumnFamilyHandle
 import org.rocksdb.ColumnFamilyOptions
 import org.rocksdb.DBOptions
 import org.rocksdb.Options
+import org.rocksdb.ReadOptions
 import org.rocksdb.RocksDB
+import org.rocksdb.RocksIterator
+import org.rocksdb.Snapshot
 import org.rocksdb.WriteBatch
 import org.rocksdb.WriteOptions
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
+import java.util.concurrent.Semaphore
 
 /** The first result of a request, kept so that a retry with the same request ID returns it again. */
 data class RequestReceipt(val index: Long, val result: String)
@@ -24,7 +28,9 @@ data class RequestReceipt(val index: Long, val result: String)
  *   records of the partition (LSN, change feed, acknowledgements) and the secondary index entries.
  *
  * Every apply writes items, records and the applied position in one synchronous WriteBatch, so a crash
- * never leaves them out of step. Log indexes start at one.
+ * never leaves them out of step. An apply that only moves the position (a read, a barrier, a Ratis metadata
+ * entry) is not synced: a crash may lose it, and replaying the log moves the position again. Log indexes
+ * start at one. Long reads go through a [View], which needs no lock.
  */
 class RocksReplica private constructor(
     private val db: RocksDB,
@@ -69,6 +75,12 @@ class RocksReplica private constructor(
     }
 
     private var closed = false
+
+    /** For a batch that only moves the applied position; a later synced write makes it durable too. */
+    private val positionOnly = WriteOptions()
+
+    /** One permit per open [View]: [close] takes them all, so the database outlives every view. */
+    private val views = Semaphore(Int.MAX_VALUE)
 
     /** The last applied log index, or 0 before the first. */
     val lastApplied: Long
@@ -155,8 +167,9 @@ class RocksReplica private constructor(
     private fun persist(index: Long, append: (WriteBatch) -> Unit) {
         WriteBatch().use { write ->
             append(write)
+            val options = if (write.count() == 0) positionOnly else syncWrites
             write.put(handles[1], positionKey, ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array())
-            db.write(syncWrites, write)
+            db.write(options, write)
         }
     }
 
@@ -188,6 +201,78 @@ class RocksReplica private constructor(
     @Synchronized
     fun indexEntries(start: String, exclusive: Boolean, end: String, limit: Int): List<String> =
         metadataPage(INDEX, start, exclusive, end, limit).keys.toList()
+
+    /**
+     * The replica as it is now, to read from any thread without holding the replica: applies go on
+     * meanwhile, and the view keeps showing this state (a RocksDB snapshot). Close it soon after use;
+     * [close] waits for the views still open.
+     */
+    @Synchronized
+    fun view(): View {
+        check(!closed)
+        views.acquireUninterruptibly()
+        return View(db.snapshot)
+    }
+
+    /** One state of the replica, from [view]. Use it from one thread at a time. */
+    inner class View internal constructor(private val snapshot: Snapshot) : AutoCloseable {
+        private val options = ReadOptions().setSnapshot(snapshot)
+        private var open = true
+
+        fun get(key: String): String? {
+            check(open)
+            return db.get(options, encodedKey(key))?.decodeToString()
+        }
+
+        /** One record of the partition, as [RocksReplica.record] reads it. */
+        fun record(key: String): String? {
+            check(open)
+            return db.get(handles[1], options, recordKey(key))?.decodeToString()
+        }
+
+        /**
+         * Hands items to [visit] in key order, from [start] (left out when [exclusive]) through [end], until
+         * [visit] returns false. `last` tells [visit] that no item follows in the range. Only the current
+         * item is in memory.
+         */
+        fun visitItems(start: String, exclusive: Boolean, end: String, visit: (key: String, value: String, last: Boolean) -> Boolean) {
+            check(open)
+            visit(db.newIterator(options), byteArrayOf(), start, exclusive, end) { key, value, last -> visit(key, value.decodeToString(), last) }
+        }
+
+        /** Like [visitItems], over secondary index entries; [visit] may read items with [get]. */
+        fun visitIndex(start: String, exclusive: Boolean, end: String, visit: (entry: String, last: Boolean) -> Boolean) {
+            check(open)
+            visit(db.newIterator(handles[1], options), byteArrayOf(INDEX), start, exclusive, end) { key, _, last -> visit(key, last) }
+        }
+
+        override fun close() {
+            if (!open) return
+            open = false
+            options.close()
+            db.releaseSnapshot(snapshot)
+            views.release()
+        }
+    }
+
+    private fun visit(cursor: RocksIterator, namespace: ByteArray, start: String, exclusive: Boolean, end: String,
+                      visit: (key: String, value: ByteArray, last: Boolean) -> Boolean) = cursor.use {
+        val first = namespace + encodedKey(start)
+        val bound = namespace + encodedKey(end)
+        fun current(): ByteArray? = if (cursor.isValid) cursor.key().takeIf { java.util.Arrays.compareUnsigned(it, bound) <= 0 } else null
+        cursor.seek(first)
+        if (exclusive && cursor.isValid && first.contentEquals(cursor.key())) cursor.next()
+        var key = current()
+        while (key != null) {
+            val value = cursor.value()
+            // Look one entry ahead, so that a caller stopping at the last one knows nothing is left.
+            cursor.next()
+            val following = current()
+            if (!visit(String(key, namespace.size, key.size - namespace.size, Charsets.UTF_16BE), value, following == null)) break
+            key = following
+        }
+        cursor.status()
+    }
 
     /**
      * Replaces every secondary index entry with [entries], in one batch. The entries derive from the
@@ -265,9 +350,12 @@ class RocksReplica private constructor(
     override fun close() {
         if (closed) return
         closed = true
+        // Views read on other threads, without the lock: the database goes only once they are closed.
+        views.acquireUninterruptibly(Int.MAX_VALUE)
         handles.forEach { it.close() }
         db.close()
         syncWrites.close()
+        positionOnly.close()
     }
 }
 
