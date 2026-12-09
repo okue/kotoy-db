@@ -40,7 +40,7 @@ class Account:
 
     def urls(self):
         """Every control plane URL this account knows, separated by commas, as drivers and members take them."""
-        return ",".join(self._urls)
+        return ",".join(self._known())
 
     def _request(self, url, path, body, timeout):
         headers = {"Content-Type": "application/json"}
