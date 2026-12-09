@@ -143,30 +143,30 @@ sequenceDiagram
     Note over T,C: ここで tokyo が切り離される
     Note over T: リースが切れると no_lease で拒否
     C->>C: tokyo にリーダーが見えない状態が afterMs 続いた
-    C->>C: LSN が最も大きいリージョン（osaka）を選び、決定を記録
+    C->>C: 最も進んだリージョン（osaka）を選び、決定を記録
     C->>C: リースの 1.1 倍 + 200 ms 待つ
     C->>O: doc_epoch（epoch + 1, writer）
     Note over O: 書き込みを受け付け始める
     Note over T,C: 分断が直る
-    C->>T: doc_epoch（role replica, start）
-    Note over T: start より上を取り消して lost/ に記録し、osaka を取り込む
+    C->>T: doc_epoch（role replica, start, osaka の履歴）
+    Note over T: osaka と食い違う LSN を取り消して lost/ に記録し、osaka を取り込む
 ```
 
 1. **リースを借りる:** [Node.kt](../../server/src/main/kotlin/kotoy/node/Node.kt) の `renewLease` は、自分が書き込みリージョンのリーダーで、リースの残りが半分以下になったら、コントロールプレーンに `POST /api/lease` を送ります。リースの起点は、要求を送った時刻です。届いたリースは `PartitionStateMachine.extendLease` がメモリーに持ちます。
 2. **リースを貸す:** [ControlStore.kt](../../server/src/main/kotlin/kotoy/launch/ControlStore.kt) の `lease` は、自分がリーダーで、構成がまだそのリージョンと epoch を書き込みリージョンとしていて、過半数のレプリカから 750 ms 以内に応答があったときだけ貸します。切り離されたコントロールプレーンのリーダーが、リースを貸し続けないためです。
 3. **リースが切れる:** 切り離された tokyo のリーダーは、リースを更新できません。切れた後の書き込みには、`startTransaction` が `no_lease` の印を付け、全メンバーが拒否します。
-4. **切り離しを見つける:** [ControlPlane.kt](../../server/src/main/kotlin/kotoy/launch/ControlPlane.kt) の `tick` が1秒ごとに全グループの状態を聞きます。`automaticFailover` は、書き込みリージョンにリーダーが見えない状態が `afterMs` 続くと、リーダーのいるリージョンのうち LSN が最も大きいものを選びます。
+4. **切り離しを見つける:** [ControlPlane.kt](../../server/src/main/kotlin/kotoy/launch/ControlPlane.kt) の `tick` が1秒ごとに全グループの状態を聞きます。`automaticFailover` は、書き込みリージョンにリーダーが見えない状態が `afterMs` 続くと、リーダーのいるリージョンのうち最も進んだものを選びます。比べるのは、最後に持つ書き込みの epoch、同じなら LSN です（Raft の投票と同じ比べ方）。
 5. **決定を先に記録する:** `failover` は、移すという決定を `ControlStore.update` で構成に記録します。記録した時点から、tokyo はリースを借りられません。この後コントロールプレーンのリーダーが止まっても、次のリーダーが記録された決定を続けます。
 6. **リースが切れるのを待つ:** `awaitLeases` が、リースの長さの 1.1 倍と 200 ms を待ちます。
 7. **新しい epoch を始める:** osaka のグループに `doc_epoch` を送ります。[DocumentPartition.kt](../../server/src/main/kotlin/kotoy/partition/DocumentPartition.kt) の `startEpoch` は、書き込みリージョンになる側では、いまの LSN を開始位置とし、ack を消して、epoch の記録を書きます。
-8. **戻ったリージョンを複製先にする:** 分断が直ると、`tick` が tokyo のグループの古い epoch に気づき、`doc_epoch`（複製先、開始位置付き）を送ります。`startEpoch` は、開始位置より上の LSN を新しい順に、feed の書く前の値で戻し、受付記録を消して、`lost/<epoch>/<LSN>` に移します。開始位置まで届いていなかったリージョンは、自分の LSN を保ち、残りを新しい書き込みリージョンから取り込みます。
+8. **戻ったリージョンを複製先にする:** 分断が直ると、`tick` が tokyo のグループの古い epoch に気づき、`doc_epoch`（複製先。開始位置と osaka の epoch の履歴付き）を送ります。`startEpoch` は、自分の履歴（`history`）と osaka の履歴を比べ、両方が持つ最新の epoch の終わりまでを残します（`agreed`）。それより上の LSN を新しい順に、feed の書く前の値で戻し、受付記録を消して、`lost/<epoch>/<LSN>` に移します。epoch を飛ばしていなければ、取り消すのは開始位置より上です。開始位置まで届いていなかったリージョンは、自分の LSN を保ち、残りを新しい書き込みリージョンから取り込みます。
 
 **守っている性質**
 
 - **決定が先:** 構成の記録は、版と Raft の任期を比べて書き換えるので、2つのリーダーが別々の決定をしません。epoch は、確定した `doc_epoch` でだけ変わります。
 - **重ならない:** 新しい epoch は、前の書き込みリージョンのリースがすべて切れてから始まります。時計の進み方の差が 10% 未満であることを前提にします。
 
-**一緒に読むテスト:** [DocumentPartitionTest](../../server/src/test/kotlin/kotoy/partition/DocumentPartitionTest.kt) の `aFailoverUndoesWhatTheNewWriteRegionNeverReceived`、`aRegionBehindTheNewWriteRegionKeepsItsLsnAndPullsTheRestFromIt`、`twoFailoversThatUndoTheSameLsnKeepBothUndoneWrites` · [ControlStoreTest](../../server/src/test/kotlin/kotoy/launch/ControlStoreTest.kt) の `aLeaderCutOffFromTheOthersStopsGrantingLeasesBeforeTheyCanElectAnother` · [test_operations.py](../../python/test_operations.py) の `test_automatic_failover_takes_over_and_undoes_what_tokyo_never_sent` · [test_partition.py](../../python/test_partition.py)
+**一緒に読むテスト:** [DocumentPartitionTest](../../server/src/test/kotlin/kotoy/partition/DocumentPartitionTest.kt) の `aFailoverUndoesWhatTheNewWriteRegionNeverReceived`、`aRegionBehindTheNewWriteRegionKeepsItsLsnAndPullsTheRestFromIt`、`aRegionThatMissedAnEpochUndoesWhatThatEpochReplaced`、`twoFailoversThatUndoTheSameLsnKeepBothUndoneWrites` · [ControlStoreTest](../../server/src/test/kotlin/kotoy/launch/ControlStoreTest.kt) の `aLeaderCutOffFromTheOthersStopsGrantingLeasesBeforeTheyCanElectAnother` · [test_operations.py](../../python/test_operations.py) の `test_automatic_failover_takes_over_and_undoes_what_tokyo_never_sent` · [test_partition.py](../../python/test_partition.py)
 
 ## クエリ
 
@@ -247,10 +247,13 @@ Cosmos DB の `LEFT(s, n)` と `RIGHT(s, n)`（文字列の先頭・末尾の n 
 - **変える場所:** [jepsen.py](../../python/kotoydb/jepsen.py) の `Checker._bounded`。読み取りが返した版が、読み取りの開始より T 秒以上前に確定した版より古くないかを調べます。
 - **確かめ方:** [test_jepsen.py](../../python/test_jepsen.py) の `CheckerTest` に、T を破る手作りの履歴と破らない履歴を足します。
 
-### 演習 6: epoch を飛ばしたリージョンの取り消し
+### 演習 6: 履歴を比べずに取り消すと
 
-[ロードマップ](../roadmap.md#正しさ障害の後もデータと約束を守る)の最初の項目です。2回のフェイルオーバーの間ずっと答えなかったリージョンは、戻るときに最新の epoch の開始位置より上しか取り消さないので、最初のフェイルオーバーで切り捨てられた書き込みが残ります。
+戻ったリージョンは、自分と新しい書き込みリージョンの epoch の履歴を比べて、取り消す範囲を決めます（[epoch を飛ばしたリージョン](../architecture/multi-region.md#epoch-を飛ばしたリージョン)）。比べるのをやめると何が起きるかを、テストで確かめます。
 
-- **まず失敗するテストを書く:** [DocumentPartitionTest](../../server/src/test/kotlin/kotoy/partition/DocumentPartitionTest.kt) の `aRegionBehindTheNewWriteRegionKeepsItsLsnAndPullsTheRestFromIt` にならいます。tokyo（epoch 0）が LSN 1〜3 を書き、virginia は 3 まで、osaka は 1 まで取り込んだとします。virginia が答えない間に、osaka で epoch 1 を LSN 1 から始めて 2〜4 を書き、osaka に追いついた tokyo で epoch 2 を LSN 4 から始めます。epoch 0 のままの virginia を epoch 2 の複製先にすると、epoch 0 の LSN 2・3 が残り、tokyo と osaka の LSN 2・3（epoch 1 の書き込み）と食い違うことを確かめます。
-- **変える場所:** 戻ったリージョンには、自分の epoch の次の epoch の開始位置から取り消させます。各 epoch の開始位置をどこに記録するか（構成か、書き込みリージョンの記録か）と、[ControlPlane.kt](../../server/src/main/kotlin/kotoy/launch/ControlPlane.kt) の `tick` が送る `doc_epoch` の開始位置、`DocumentPartition.startEpoch` の取り消しの範囲を決めます。
-- **確かめ方:** 演習 4 の障害で、あるリージョンを止めたまま2回フェイルオーバーさせ、`convergence` の検査が合格することを確かめます。
+- **壊してみる:** [DocumentPartition.kt](../../server/src/main/kotlin/kotoy/partition/DocumentPartition.kt) の `startEpoch` で、`agreed(command.history, command.start)` を `minOf(head, command.start)` に置き換えます。新しい書き込みリージョンの開始位置より上だけを取り消す、素朴な規則です。
+- **確かめ方:** `DocumentPartitionTest` を動かすと、`aRegionThatMissedAnEpochUndoesWhatThatEpochReplaced` と `aWriteRegionThatMissedAnEpochHasOthersUndoThatEpoch` の2つが失敗します。それぞれ、どのリージョンのどの LSN に、どの epoch の書き込みが残ったかを、テストの筋書きから説明してください。
+- **考える:** 履歴のうち、両方が持つ最新の epoch だけを見れば足りるのはなぜでしょうか。
+
+??? note "考え方"
+    epoch ごとに書き込みリージョンは1つで、LSN を一度ずつ振ります。同じ LSN に同じ epoch のエントリーがあれば、同じ書き込みリージョンが振った同じ書き込みで、それより前もその書き込みリージョンのものと同じです。そのため、両方が持つ最新の epoch の終わり（短いほう）までは一致し、その先は一致しません。Raft で、同じ index・同じ term のエントリーがあればそこまでのログが一致する性質（Log Matching）と同じ考え方です。

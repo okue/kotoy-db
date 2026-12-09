@@ -27,9 +27,11 @@ internal sealed interface ReplicatedCommand {
     /**
      * Starts [epoch] in this region: [writer] accepts the partition's writes from LSN [start] on. The new
      * write region ([role] `writer`) continues from its own LSN; another region (`replica`) first undoes
-     * any LSN above [start] that the new write region never received, and then replays its feed.
+     * every LSN where its entries differ from the new write region's, whose epochs [history] gives, and then
+     * replays its feed.
      */
-    data class DocEpoch(val epoch: Long, val writer: String, val start: Long, val role: String) : ReplicatedCommand
+    data class DocEpoch(val epoch: Long, val writer: String, val start: Long, val role: String,
+        val history: List<EpochStart>) : ReplicatedCommand
     /** Stops (or, when [fenced] is false, resumes) writes in the write region of [epoch], before a planned failover. */
     data class DocFence(val epoch: Long, val fenced: Boolean) : ReplicatedCommand
     /**
@@ -107,7 +109,9 @@ private fun decode(command: JsonNode): ReplicatedCommand = when (command.string(
     "doc_epoch" -> {
         val role = command.string("role")
         require(role in setOf("writer", "replica")) { "Expected role writer or replica" }
-        ReplicatedCommand.DocEpoch(command.long("epoch", 1), command.string("writer"), command.long("start"), role)
+        require(role == "writer" || command.path("history").isArray) { "A replica needs the write region's history" }
+        ReplicatedCommand.DocEpoch(command.long("epoch", 1), command.string("writer"), command.long("start"), role,
+            epochHistory(command.path("history")))
     }
     "doc_fence" -> ReplicatedCommand.DocFence(command.long("epoch"), command.path("fenced").asBoolean(true))
     "doc_read" -> {

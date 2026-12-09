@@ -2,7 +2,9 @@ package kotoy.launch
 
 import com.fasterxml.jackson.databind.JsonNode
 import kotoy.console.AccountControl
+import kotoy.partition.EpochStart
 import kotoy.partition.GroupClient
+import kotoy.partition.epochHistory
 import kotoy.topology.GroupSpec
 import kotoy.topology.Topology
 import kotoy.topology.hasPort
@@ -24,7 +26,7 @@ import kotlin.concurrent.withLock
  * [peers] is the leader's configuration (`n1`, `n2`, ...), null without a leader.
  */
 internal data class GroupState(val lsn: Long, val global: Long, val epoch: Long, val writer: String?, val start: Long,
-    val mode: String?, val fenced: Boolean, val leader: Boolean, val peers: Set<String>?)
+    val mode: String?, val fenced: Boolean, val leader: Boolean, val peers: Set<String>?, val history: List<EpochStart>)
 
 /** Where a member listens first when its host is named without a port. */
 internal const val BASE_PORT = 7100
@@ -130,14 +132,16 @@ internal class ControlPlane(private val store: ControlStore, private val launche
         return GroupState(reply.path("lsn").asLong(), reply.path("global").asLong(), epoch.path("epoch").asLong(),
             epoch.path("writer").textValue(), epoch.path("start").asLong(), reply.path("mode").textValue(),
             reply.path("fenced").asBoolean(), leader != null,
-            leader?.path("raft")?.path("peers")?.map { it.asText() }?.toSet())
+            leader?.path("raft")?.path("peers")?.map { it.asText() }?.toSet(), epochHistory(reply.path("history")))
     }
 
     private fun submit(partition: Int, region: String, command: JsonNode): JsonNode = client(partition, region).submit(command)
 
-    private fun startEpoch(partition: Int, region: String, epoch: Long, writer: String, start: Long, role: String): JsonNode =
+    /** Starts [epoch] in [region]. A replica gets the [history] of [writer], to find where their entries part. */
+    private fun startEpoch(partition: Int, region: String, epoch: Long, writer: String, start: Long, role: String,
+        history: List<EpochStart>? = null): JsonNode =
         submit(partition, region, json.createObjectNode().put("op", "doc_epoch").put("epoch", epoch).put("writer", writer)
-            .put("start", start).put("role", role))
+            .put("start", start).put("role", role).also { if (history != null) it.set<JsonNode>("history", json.valueToTree(history)) })
 
     // ---- failover ----
 
@@ -206,10 +210,11 @@ internal class ControlPlane(private val store: ControlStore, private val launche
             return pending
         }
         val begin = promoted.path("start").asLong()
+        val history = epochHistory(promoted.path("history"))
         val undone = LinkedHashMap<String, Any?>()
         for (region in current.regions.filter { it != target }) {
             undone[region] = try {
-                startEpoch(partition, region, next, target, begin, "replica").path("undone").asLong()
+                startEpoch(partition, region, next, target, begin, "replica", history).path("undone").asLong()
             } catch (_: IOException) {
                 null // Reconciliation tells it once it answers.
             }
@@ -290,7 +295,7 @@ internal class ControlPlane(private val store: ControlStore, private val launche
                 for ((region, state) in states) {
                     if (region == writer || state == null || !state.leader || state.epoch >= epoch) continue
                     try {
-                        val reply = startEpoch(partition, region, epoch, writer, writerState.start, "replica")
+                        val reply = startEpoch(partition, region, epoch, writer, writerState.start, "replica", writerState.history)
                         event("rejoined", "partition" to partition, "region" to region, "epoch" to epoch,
                             "undone" to reply.path("undone").asLong())
                     } catch (_: IOException) {
@@ -311,8 +316,11 @@ internal class ControlPlane(private val store: ControlStore, private val launche
         val since = unhealthySince.getOrPut(partition) { System.currentTimeMillis() }
         if (System.currentTimeMillis() - since < after) return
         val regions = topology.regions
+        // Like a Raft vote: the latest epoch written in first, then the highest LSN, so the new write region holds
+        // what the last epoch wrote rather than writes an earlier failover undid.
         val best = states.filter { (region, state) -> region != writer && state?.leader == true }
-            .maxWithOrNull(compareBy<Map.Entry<String, GroupState?>> { it.value!!.lsn }.thenByDescending { regions.indexOf(it.key) })
+            .maxWithOrNull(compareBy<Map.Entry<String, GroupState?>> { it.value!!.history.lastOrNull()?.epoch ?: 0L }
+                .thenBy { it.value!!.lsn }.thenByDescending { regions.indexOf(it.key) })
             ?: return
         try {
             failover(partition, best.key, force = true, reason = "automatic")

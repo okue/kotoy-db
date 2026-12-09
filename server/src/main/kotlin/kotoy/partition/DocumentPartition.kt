@@ -20,6 +20,12 @@ internal data class DocOp(val kind: String, val key: String, val doc: String?, v
 internal data class FeedEntry(val ts: Long, val writes: MutationBatch, val epoch: Long = 0, val id: UUID? = null,
     val result: String? = null)
 
+/** One epoch in a replica's history: the first LSN written in it. */
+internal data class EpochStart(val epoch: Long, val first: Long)
+
+/** Reads a history as [DocumentPartition.history] gives it. */
+internal fun epochHistory(node: JsonNode) = node.map { EpochStart(it.path("epoch").asLong(), it.path("first").asLong()) }
+
 internal data class PartitionState(val lsn: Long, val global: Long, val epoch: Long, val writer: String?, val mode: String?)
 
 /**
@@ -56,9 +62,12 @@ internal fun stamp(doc: String, lsn: Long, ts: Long): String {
  *
  * Roles change only through epochs. Epoch 0 is the account's first write region, fixed by the first write
  * or replay. A failover starts a later epoch ([epoch]): the new write region continues from its LSN, and
- * every other region undoes the LSNs above that point, which only the old write region had, by restoring
- * the values each feed entry recorded before it (`before`). The undone entries stay under `lost/`. A region
- * still short of that point keeps its LSN and replays the rest from the new write region.
+ * every other region undoes the LSNs where its entries differ from the new write region's, by restoring
+ * the values each feed entry recorded before it (`before`), and replays the rest from the new write region.
+ * Usually those are the LSNs above the new write region's, which only the old write region had. A region
+ * that missed an epoch, or a new write region that did, also differ below it: each replica keeps the epochs
+ * its entries were written in ([history]), and the two agree up to the end of the latest epoch both wrote
+ * in. The undone entries stay under `lost/`.
  * Feed entries are dropped once every region applied them and [PartitionOptions.feedRetention] newer
  * ones exist, so the undone ones are always still there.
  */
@@ -71,6 +80,31 @@ internal class DocumentPartition(private val replica: RocksReplica, private val 
     private fun epochRecord(): JsonNode? = replica.record("epoch")?.let(json::readTree)
     val epoch: Long get() = epochRecord()?.path("epoch")?.asLong() ?: 0L
     private val fenced: Boolean get() = replica.record("fenced") != null
+
+    /**
+     * The epochs this replica's entries were written in, oldest first. Each epoch has one write region, which
+     * numbers its writes once, so two replicas whose entries at an LSN come from the same epoch hold the same
+     * write there, and the same entries before it.
+     */
+    fun history(): List<EpochStart> = replica.record("history")?.let { epochHistory(json.readTree(it)) } ?: emptyList()
+
+    /** Adds [epoch] to [history] when [lsn], written in it, is the first such LSN. */
+    private fun extend(history: List<EpochStart>, epoch: Long, lsn: Long) =
+        if (history.lastOrNull()?.epoch == epoch) history else history + EpochStart(epoch, lsn)
+
+    /**
+     * The last LSN where this replica's entries and those of a replica with [theirs] history, ending at [end],
+     * are the same: the end of the latest epoch both have entries from, in the shorter of the two.
+     */
+    private fun agreed(theirs: List<EpochStart>, end: Long): Long {
+        val mine = history()
+        val epoch = mine.lastOrNull { entry -> theirs.any { it.epoch == entry.epoch } }?.epoch ?: return 0L
+        fun last(history: List<EpochStart>, head: Long): Long {
+            val next = history.indexOfFirst { it.epoch == epoch } + 1
+            return if (next < history.size) history[next].first - 1 else head
+        }
+        return minOf(last(mine, lsn), last(theirs, end))
+    }
 
     /** What a replicator needs: how far this replica got, its epoch and that epoch's write region (null in epoch 0). */
     fun state() = PartitionState(lsn, global, epoch, epochRecord()?.path("writer")?.asText(), mode)
@@ -156,6 +190,8 @@ internal class DocumentPartition(private val replica: RocksReplica, private val 
             records[feedKey(next)] = json.writeValueAsString(mapOf("ts" to command.ts, "writes" to writes,
                 "before" to writes.keys.associateWith { replica.get(it) }, "epoch" to epoch,
                 "id" to command.id.toString(), "result" to text))
+            val history = history()
+            extend(history, epoch, next).let { if (it != history) records["history"] = json.writeValueAsString(it) }
         }
         val receipt = replica.applyWrite(position, items, batch(records), command.id, text, index)
         return mapOf("index" to receipt.index, "result" to json.readTree(receipt.result))
@@ -219,6 +255,8 @@ internal class DocumentPartition(private val replica: RocksReplica, private val 
         val pending = LinkedHashMap<String, String?>()
         val records = LinkedHashMap<String, String?>()
         val receipts = LinkedHashMap<UUID, String?>()
+        val known = history()
+        var history = known
         for ((offset, entry) in command.entries.withIndex()) {
             val entryLsn = command.first + offset
             if (entryLsn <= applied) continue
@@ -232,8 +270,10 @@ internal class DocumentPartition(private val replica: RocksReplica, private val 
             records[feedKey(entryLsn)] = json.writeValueAsString(mapOf("ts" to entry.ts, "writes" to values,
                 "before" to before, "epoch" to entry.epoch, "id" to entry.id?.toString(), "result" to entry.result))
             if (entry.id != null && entry.result != null) receipts[entry.id] = entry.result
+            history = extend(history, entry.epoch, entryLsn)
             applied = entryLsn
         }
+        if (history != known) records["history"] = json.writeValueAsString(history)
         val global = minOf(applied, maxOf(global, command.global))
         records["lsn"] = applied.toString()
         records["global"] = global.toString()
@@ -282,11 +322,14 @@ internal class DocumentPartition(private val replica: RocksReplica, private val 
         val writer = command.role == "writer"
         if (writer && head < command.start) return unchanged("behind")
         val start = if (writer) head else command.start
+        // A replica keeps what it shares with the new write region. That ends at the new write region's LSN, or
+        // earlier when this replica missed an epoch, or the new write region did, and the two hold other writes.
+        val kept = if (writer) head else agreed(command.history, command.start)
         val values = LinkedHashMap<String, String?>()
         val records = LinkedHashMap<String, String?>()
         val receipts = LinkedHashMap<UUID, String?>()
-        // Undo, newest first, what the new write region never received.
-        for (undone in head downTo start + 1) {
+        // Undo, newest first, what the new write region does not have.
+        for (undone in head downTo kept + 1) {
             val text = replica.record(feedKey(undone)) ?: return unchanged("cannot_undo")
             val entry = json.readTree(text)
             entry.path("before").fields().forEach { (key, value) -> values[key] = value.textValue() }
@@ -299,12 +342,14 @@ internal class DocumentPartition(private val replica: RocksReplica, private val 
         records["epoch"] = json.writeValueAsString(mapOf("epoch" to command.epoch, "writer" to command.writer, "start" to start))
         records["mode"] = command.role
         records["fenced"] = null
-        // A region behind the new write region keeps what it has and replays the rest from the new write region's feed.
-        records["lsn"] = minOf(head, start).toString()
-        records["global"] = minOf(global, start).toString()
+        // It replays the rest from the new write region's feed.
+        records["lsn"] = kept.toString()
+        records["global"] = minOf(global, kept).toString()
+        if (kept < head) records["history"] = json.writeValueAsString(history().filter { it.first <= kept })
         val (items, index) = changes(values)
         replica.applyWrite(position, items, batch(records), null, "", index, receipts)
-        return mapOf("index" to position, "status" to "ok", "start" to start, "undone" to maxOf(0L, head - start), "epoch" to command.epoch)
+        return mapOf("index" to position, "status" to "ok", "start" to start, "undone" to head - kept, "epoch" to command.epoch,
+            "history" to history())
     }
 
     // ---- reads ----
@@ -332,7 +377,7 @@ internal class DocumentPartition(private val replica: RocksReplica, private val 
         "doc_status" -> mapOf("lsn" to lsn, "global" to global, "mode" to mode, "acks" to acks(),
             "applied" to replica.lastApplied, "epoch" to (epochRecord() ?: mapOf("epoch" to 0)),
             "fenced" to fenced, "feedStart" to (replica.record("feed_start")?.toLong() ?: 1L),
-            "lost" to replica.records(LOST, false, LOST + "\uFFFF", 10_000).size)
+            "lost" to replica.records(LOST, false, LOST + "\uFFFF", 10_000).size, "history" to history())
         "doc_read" -> reads().use { it.read(command) }
         "doc_feed" -> {
             val after = command.path("after").asLong(0)

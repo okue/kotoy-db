@@ -26,8 +26,10 @@ class DocumentPartitionTest {
             regions: List<String> = listOf("osaka", "virginia"), epoch: Long = 0) =
             partition.write(++position, ReplicatedCommand.DocWrite(id, ts, ops.toList(), regions, bound, epoch))["result"]!! as JsonNode
 
-        fun epoch(epoch: Long, writer: String, start: Long, role: String) =
-            partition.startEpoch(++position, ReplicatedCommand.DocEpoch(epoch, writer, start, role))
+        /** Starts [epoch]; a replica compares its entries with those of [from], the new write region. */
+        fun epoch(epoch: Long, writer: String, start: Long, role: String, from: Replica? = null,
+            history: List<EpochStart> = from?.partition?.history().orEmpty()) =
+            partition.startEpoch(++position, ReplicatedCommand.DocEpoch(epoch, writer, start, role, history))
 
         fun fence(epoch: Long, fenced: Boolean) = partition.fence(++position, ReplicatedCommand.DocFence(epoch, fenced))
 
@@ -228,7 +230,7 @@ class DocumentPartitionTest {
             assertEquals(1L, osaka.epoch(1, "osaka", 0, "writer")["start"])
             assertEquals("not_write_region", tokyo.write(create("c", """{"id":"c"}"""), epoch = 1).path("status").asText())
             // Back again, tokyo undoes LSNs 2 and 3, newest first, and keeps them as lost.
-            assertEquals(2L, tokyo.epoch(1, "osaka", 1, "replica")["undone"])
+            assertEquals(2L, tokyo.epoch(1, "osaka", 1, "replica", osaka)["undone"])
             assertEquals(1L, tokyo.partition.lsn)
             assertEquals(1L, json.readTree(tokyo.store.get("a")).path("n").asLong())
             assertNull(tokyo.store.get("b"))
@@ -256,13 +258,67 @@ class DocumentPartitionTest {
 
                 // tokyo is cut off; osaka, the furthest along, takes over at LSN 2. virginia has only LSN 1.
                 assertEquals(2L, osaka.epoch(1, "osaka", 0, "writer")["start"])
-                assertEquals(0L, virginia.epoch(1, "osaka", 2, "replica")["undone"])
+                assertEquals(0L, virginia.epoch(1, "osaka", 2, "replica", osaka)["undone"])
                 assertEquals(1L, virginia.partition.lsn)
                 osaka.write(create("c", """{"id":"c"}"""), epoch = 1)
                 // virginia pulls LSN 2, written in epoch 0, and then epoch 1's LSN 3 from osaka.
                 assertEquals("ok", virginia.pull(osaka, epoch = 1)["status"])
                 assertEquals(3L, virginia.partition.lsn)
                 assertEquals("""{"id":"b","_lsn":2,"_ts":1000}""", virginia.store.get("b"))
+            }
+        }
+    }
+
+    @Test fun aRegionThatMissedAnEpochUndoesWhatThatEpochReplaced() = Replica().use { tokyo ->
+        Replica().use { osaka ->
+            Replica().use { virginia ->
+                for (key in listOf("a", "b", "c")) tokyo.write(create(key, """{"id":"$key"}"""))
+                virginia.pull(tokyo)
+                osaka.pull(tokyo, upTo = 1)
+
+                // virginia does not answer through two failovers. Epoch 1 starts in osaka at LSN 1 and replaces
+                // tokyo's LSNs 2 and 3; epoch 2 starts in tokyo at LSN 4.
+                osaka.epoch(1, "osaka", 0, "writer")
+                assertEquals(2L, tokyo.epoch(1, "osaka", 1, "replica", osaka)["undone"])
+                for (key in listOf("d", "e", "f")) osaka.write(create(key, """{"id":"$key"}"""), epoch = 1)
+                tokyo.pull(osaka, epoch = 1)
+                assertEquals(4L, tokyo.epoch(2, "tokyo", 0, "writer")["start"])
+                assertEquals(0L, osaka.epoch(2, "tokyo", 4, "replica", tokyo)["undone"])
+
+                // virginia still holds epoch 0's LSNs 2 and 3: it undoes them and takes epoch 1's from tokyo.
+                assertEquals(2L, virginia.epoch(2, "tokyo", 4, "replica", tokyo)["undone"])
+                assertEquals(1L, virginia.partition.lsn)
+                assertEquals("ok", virginia.pull(tokyo, epoch = 2)["status"])
+                assertEquals(4L, virginia.partition.lsn)
+                assertNull(virginia.store.get("b"))
+                assertEquals("""{"id":"d","_lsn":2,"_ts":1000}""", virginia.store.get("d"))
+                assertEquals(tokyo.partition.history(), virginia.partition.history())
+                assertEquals(listOf(EpochStart(0, 1), EpochStart(1, 2)), virginia.partition.history())
+            }
+        }
+    }
+
+    @Test fun aWriteRegionThatMissedAnEpochHasOthersUndoThatEpoch() = Replica().use { tokyo ->
+        Replica().use { osaka ->
+            Replica().use { virginia ->
+                for (key in listOf("a", "b", "c")) tokyo.write(create(key, """{"id":"$key"}"""))
+                virginia.pull(tokyo)
+                osaka.pull(tokyo, upTo = 1)
+                osaka.epoch(1, "osaka", 0, "writer")
+                tokyo.epoch(1, "osaka", 1, "replica", osaka)
+                osaka.write(create("d", """{"id":"d"}"""), epoch = 1)
+                tokyo.pull(osaka, epoch = 1)
+
+                // Only virginia answers, and a forced failover makes it write at its LSN 3, all from epoch 0.
+                assertEquals(3L, virginia.epoch(2, "virginia", 0, "writer")["start"])
+                // tokyo and osaka undo epoch 1's LSN 2, which virginia never had, and take epoch 0's LSNs 2 and 3 from it.
+                for (region in listOf(tokyo, osaka)) {
+                    assertEquals(1L, region.epoch(2, "virginia", 3, "replica", virginia)["undone"])
+                    assertEquals("ok", region.pull(virginia, epoch = 2)["status"])
+                    assertEquals(listOf("""{"id":"b","_lsn":2,"_ts":1000}""", null),
+                        listOf(region.store.get("b"), region.store.get("d")))
+                    assertEquals(virginia.partition.history(), region.partition.history())
+                }
             }
         }
     }
@@ -274,11 +330,11 @@ class DocumentPartitionTest {
             tokyo.write(create("b", """{"id":"b"}"""))
             // Epoch 1 starts in osaka at LSN 1: tokyo undoes its LSN 2 and takes osaka's LSN 2.
             osaka.epoch(1, "osaka", 0, "writer")
-            tokyo.epoch(1, "osaka", 1, "replica")
+            tokyo.epoch(1, "osaka", 1, "replica", osaka)
             osaka.write(create("c", """{"id":"c"}"""), epoch = 1)
             tokyo.pull(osaka, epoch = 1)
             // Epoch 2 starts elsewhere at LSN 1 again: tokyo undoes osaka's LSN 2 as well.
-            assertEquals(1L, tokyo.epoch(2, "virginia", 1, "replica")["undone"])
+            assertEquals(1L, tokyo.epoch(2, "virginia", 1, "replica", history = listOf(EpochStart(0, 1)))["undone"])
 
             fun lost(after: String? = null) = (tokyo.partition.staleRead(json.createObjectNode().put("op", "doc_lost")
                 .put("limit", 1).put("after", after))["entries"] as List<*>).map { it as JsonNode }
@@ -301,8 +357,8 @@ class DocumentPartitionTest {
             osaka.pull(tokyo)
             assertEquals("behind", Replica().use { it.epoch(1, "osaka", 1, "writer")["status"] })
             assertEquals(1L, osaka.epoch(1, "osaka", 1, "writer")["start"])
-            assertEquals(0L, tokyo.epoch(1, "osaka", 1, "replica")["undone"])
-            assertEquals("stale_epoch", tokyo.epoch(1, "osaka", 1, "replica")["status"])
+            assertEquals(0L, tokyo.epoch(1, "osaka", 1, "replica", osaka)["undone"])
+            assertEquals("stale_epoch", tokyo.epoch(1, "osaka", 1, "replica", osaka)["status"])
             assertEquals(2L, osaka.write(create("b", """{"id":"b"}"""), epoch = 1).path("lsn").asLong())
         }
     }
