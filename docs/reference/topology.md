@@ -2,10 +2,10 @@
 
 アカウントの構成です。Cosmos DB でいうアカウントのメタデータにあたります。`LocalAccount` は、新しいアカウントをこのファイルに書いてから `kotoy start` に渡します。
 
-構成の正本は、コントロールプレーン（`kotoy start` か `kotoy control`）の Raft のログです。フェイルオーバーとメンバーの追加・削除は、コントロールプレーンのリーダーが新しい構成をログに書き、`version` を 1 増やします。各レプリカは、適用した構成を `<データディレクトリー>/topology.json` に書き出します。ほかのプロセスは、次のどちらかで変化を知ります。
+構成の正本は、コントロールプレーン（`kotoy control` か `kotoy start`）の Raft のログです。フェイルオーバーとメンバーの追加・削除は、コントロールプレーンのリーダーが新しい構成をログに書き、`version` を 1 増やします。各レプリカは、適用した構成を `<データディレクトリー>/topology.json` に書き出します。ほかのプロセスは、次のどちらかで変化を知ります。
 
 - **ファイル:** パスを渡されたプロセスは、実行中もファイルを見張り、変わったら読み直します（100 ms に 1 回まで）。同じマシンのプロセスだけが使えます。
-- **HTTP API:** コントロールプレーンの URL を渡されたプロセスは、`GET /api/topology` で同じ内容を読み、`version` が変わるのを long poll で待ちます。[複数のホストで動かす](../guides/multi-host.md)
+- **HTTP API:** コントロールプレーンの URL を渡されたプロセスは、`GET /api/topology` で同じ内容を読み、`version` が変わるのを long poll で待ちます。[ホストに置いて起動する](../guides/README.md)
 
 ```json
 {
@@ -39,10 +39,10 @@
 
 ## 項目
 
-| キー | 既定値 | `kotoy start` のオプション・`LocalAccount` の引数 | 意味 |
+| キー | 既定値 | `kotoy control`・`kotoy start` のオプション、`LocalAccount` の引数 | 意味 |
 | --- | --- | --- | --- |
 | `version` | `0` | — | コントロールプレーンが構成を変えるたびに 1 増える番号。HTTP API で変化を待つときに使う |
-| `regions` | 必須 | `--regions`・`regions`（`kotoy control` は `--hosts`） | リージョン名の並び。重複不可 |
+| `regions` | 必須 | `--hosts`（`kotoy start` は `--regions`）・`regions` | リージョン名の並び。重複不可 |
 | `writeRegion` | `regions` の先頭 | `write_region` | パーティションに `writeRegion` がないときの書き込みリージョン |
 | `consistency` | `session` | `--consistency`・`consistency` | アカウントの整合性レベル。`strong`、`bounded`、`session`、`prefix`、`eventual` |
 | `boundedStaleness` | `{"versions": 100, "seconds": 5}` | `bounded_staleness=(K, T)` | Bounded staleness の上限。どちらも正の値 |
@@ -51,10 +51,10 @@
 | `replicationPollMs` | `10` | — | 取り込むものがなかったとき、レプリケーターが次の問い合わせまで空ける時間 |
 | `feedRetention` | `1000` | `feed_retention` | change feed に残す件数。全リージョンが取り込み、かつ最新からこの件数より古いエントリーを消す |
 | `snapshotEntries` | `10000` | `snapshot_entries` | Raft ログがこの件数たまるごとにスナップショットを作り、それより前のログを消す |
-| `automaticFailover.afterMs` | なし（自動フェイルオーバーしない） | `--auto-failover`（秒）・`auto_failover`（秒） | 書き込みリージョンのグループにリーダーがない状態がこの時間続くと、書き込みを別のリージョンへ移す。1000 以上。multi region では、書き込みリージョンがこの半分の長さのリースを借りて書き込む（[書き込みのリース](../architecture/multi-region.md#書き込みのリース)） |
+| `automaticFailover.afterMs` | なし（自動フェイルオーバーしない） | `--auto-failover`（秒）・`auto_failover`（秒） | コントロールプレーンから書き込みリージョンのリーダーが見えない状態（停止や分断）がこの時間続くと、書き込みを別のリージョンへ移す。1000 以上。multi region では、書き込みリージョンがこの半分の長さのリースを借りて書き込む（[書き込みのリース](../architecture/multi-region.md#書き込みのリース)） |
 | `simulatedRttMs` | なし | `--rtt`・`rtt_ms` | リージョン間の擬似 RTT（ミリ秒）。キーは `tokyo/osaka` の形で、向きは問わない |
-| `containers` | 必須 | `containers`（`kotoy start` は `orders` → `/customerId`） | コンテナー名 → `{"partitionKey": "/path", "indexes": ["/path", ...]}`。1つ以上 |
-| `containers.*.indexes` | なし | `--indexes`・`containers` の値 | セカンダリインデックスを作るパス。[クエリの仕組み](../architecture/query.md#セカンダリインデックス) |
+| `containers` | 必須 | `containers`（CLI で作ると `orders` → `/customerId`） | コンテナー名 → `{"partitionKey": "/path", "indexes": ["/path", ...]}`。1つ以上 |
+| `containers.*.indexes` | なし | `--indexes`・`containers` の値 | セカンダリーインデックスを作るパス。[クエリの仕組み](../architecture/query.md#セカンダリーインデックス) |
 | `partitions` | 必須 | `--partitions`・`--members`・`--hosts`・`partitions`（数）・`members` | 物理パーティションごとに、リージョン名 → `{"group": UUID, "members": {メンバー番号: "ホスト:ポート"}}`。IPv6 は `"[::1]:7100"` の形 |
 | `partitions[i].writeRegion` | 上の `writeRegion` | `--write-regions`・`write_regions` | そのパーティションの書き込みを確定するリージョン。フェイルオーバーで書き換わる |
 | `partitions[i].epoch` | `0` | — | 書き込みリージョンが変わるたびに 1 増える番号。フェイルオーバーで書き換わる |
@@ -72,8 +72,10 @@
 - **グループ:** UUID が互いに異なる。同じリージョンのグループは全パーティションで同じメンバー番号を持つ（1 つのメンバープロセスが全パーティションを受け持つため）。メンバー数はリージョンごとに違ってよい。
 - **アドレス:** `ホスト:ポート` の形で、ポートは 1〜65535。全体で重複しない。1つのメンバーは、全パーティションで同じホストを使う。
 - **epoch:** 0 以上。
-- **コンテナー:** 名前は空でなく、`\u0000` と `￿` を含まない。パーティションキーとインデックスのパスは `/` で始まる（`/address/city` のような入れ子も可）。インデックスのパスは重複しない。
+- **コンテナー:** 名前は空でなく、`\u0000` と `\uffff` を含まない。パーティションキーとインデックスのパスは `/` で始まる（`/address/city` のような入れ子も可）。インデックスのパスは重複しない。
 - **RTT:** キーの両端が `regions` に含まれ、値は0以上の整数。
+- **メンバー番号とレプリカ番号:** メンバー番号と `control` の番号は1以上。`nextMember` のキーは `regions` に含まれる。
+- **設定値:** `consistency` は5つのレベルのどれか。`version` は0以上。`boundedStaleness` は `versions` が1以上で `seconds` が正。`feedRetention` は0以上、`snapshotEntries` は1以上。`automaticFailover.afterMs` は 1000 以上。
 
 ## 作成後に変えられるもの
 

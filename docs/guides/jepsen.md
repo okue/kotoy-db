@@ -1,6 +1,6 @@
 # Jepsen 風に整合性を検査する
 
-[multi region のアカウント](README.md#構成を選ぶ)に対して、複数リージョンのクライアントから同時に読み書きします。その間にプロセスの停止やネットワーク分断などの障害を注入し、記録した履歴が整合性レベルの約束を守っているかを、実行後に検査します。書き込みリージョンを切り離して自動フェイルオーバーを起こせば、フェイルオーバーで取り消された確定済みの書き込み（RPO）も数えます。考え方は [Jepsen](https://jepsen.io/) にならっています。これまでの検査結果は、リージョン間の複製と整合性の[分断とフェイルオーバーの検査結果](../architecture/multi-region.md#分断とフェイルオーバーの検査結果)と[障害を注入した検査の結果](../architecture/multi-region.md#障害を注入した検査の結果)にあります。
+1台のマシンで起動した multi region のアカウント（[LocalAccount](single-host.md#コードから起動するlocalaccount)）に対して、複数リージョンのクライアントから同時に読み書きします。その間にプロセスの停止やネットワーク分断などの障害を注入し、記録した履歴が整合性レベルの約束を守っているかを、実行後に検査します。書き込みリージョンを切り離して自動フェイルオーバーを起こせば、フェイルオーバーで取り消された確定済みの書き込み（RPO）も数えます。考え方は [Jepsen](https://jepsen.io/) にならっています。これまでの検査結果は、リージョン間の複製と整合性の[分断とフェイルオーバーの検査結果](../architecture/multi-region.md#分断とフェイルオーバーの検査結果)と[障害を注入した検査の結果](../architecture/multi-region.md#障害を注入した検査の結果)にあります。
 
 ## 実行する
 
@@ -10,14 +10,18 @@ PYTHONPATH=python python3 examples/jepsen.py --consistency strong --nemesis mixe
 PYTHONPATH=python python3 examples/jepsen.py --consistency session --nemesis partition --interval 6 --auto-failover 2
 ```
 
-tokyo（書き込み）・osaka・virginia の3リージョンを起動します。RTT は tokyo–osaka 10ms、tokyo–virginia 80ms、osaka–virginia 90ms（擬似）です。各リージョンのクライアントが、1つの論理パーティションにある数個のアイテムを読み書きします。検査に通れば終了コード 0、違反があれば 1 で終わります。
+tokyo（書き込み）・osaka・virginia の3リージョン（各3メンバー、物理パーティション1つ）を一時ディレクトリーに起動し、終わると消します。RTT は tokyo–osaka 10ms、tokyo–virginia 80ms、osaka–virginia 90ms（擬似）です。各リージョンのクライアントが、1つの論理パーティションにある数個のアイテムを読み書きします。検査に通れば終了コード 0、違反があれば 1 で終わります。
+
+- **アカウントの設定:** Bounded staleness の T は30秒（K は `--bound`）、Bounded の再試行は2秒、Strong の待ちは5秒です。障害の下で拒否や時間切れが起きやすいように、既定より短くしています。
+- **時間と負荷:** `--duration` に、障害を直した後に全リージョンがそろうのを待つ時間（最大60秒）が加わります。メンバー9つとクライアントで十数個の JVM を動かし、CPU を多く使います。
+- **ログ:** 一時ディレクトリーごと消えるので、メンバーのログは残りません。残したいときは `--history` で履歴を保存します。
 
 | オプション | 既定値 | 意味 |
 | --- | --- | --- |
 | `--consistency` | `strong` | アカウントの整合性レベル。検査もこのレベルの約束で行います |
 | `--nemesis` | `mixed` | 注入する障害。`none`、`kill`、`pause`、`region`、`partition`、`mixed`（ランダムに混ぜる） |
 | `--interval` | `3` | 1つの障害を続ける秒数。障害の間も同じ秒数だけ空けます |
-| `--auto-failover` | なし | 書き込みリージョンにリーダーがない状態がこの秒数続くと、自動フェイルオーバーします。リースも有効になります（[書き込みのリース](../architecture/multi-region.md#書き込みのリース)） |
+| `--auto-failover` | なし | コントロールプレーンから書き込みリージョンのリーダーが見えない状態（停止や分断）がこの秒数続くと、自動フェイルオーバーします。リースも有効になります（[書き込みのリース](../architecture/multi-region.md#書き込みのリース)） |
 | `--duration` | `30` | クライアントが操作を続ける秒数 |
 | `--clients` | `1` | リージョンごとのクライアント数 |
 | `--bound` | `5` | Bounded staleness の K（版の数） |
@@ -26,7 +30,7 @@ tokyo（書き込み）・osaka・virginia の3リージョンを起動します
 | `--history` | なし | 履歴を JSON Lines で保存するファイル |
 | `--compare` | なし | 同じ履歴を、他のレベルの約束でも検査します |
 
-Python から直接使うこともできます。`partition` と `mixed` の障害には、`faults=True` で作ったアカウントが要ります。
+Python から直接使うこともできます。アカウントは、物理パーティションが1つの `LocalAccount` です。障害はメンバー番号1〜3を止めるので、メンバーを足し引きしていないアカウントを使います。`partition` と `mixed` の障害には、`faults=True` で作ったアカウントが要ります。
 
 ```python
 from kotoydb import LocalAccount
@@ -101,7 +105,7 @@ Jepsen の線形化検査（Knossos など）は、操作の並べ方を探索�
 
 ## 結果を読む
 
-最初に注入した障害の一覧、次にフェイルオーバーごとの損失、検査の表を出します。違反があれば、検査ごとに最大3件の例を続けて出します。
+`examples/jepsen.py` は、最初に注入した障害の一覧を出し、続けて `format_report` がフェイルオーバーごとの損失と検査の表を出します。違反があれば、検査ごとに最大3件の例を続けて出します。
 
 ```text
 consistency=session valid=True operations={'ok': 3063, 'fail': 5}

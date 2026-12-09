@@ -5,13 +5,13 @@ kotoy-db は、Kotlin/JVM で書いた Azure Cosmos DB 風のドキュメント�
 - **1つの実装、3つの構成:** 1台で動かす standalone、3台で複製する single region、リージョン間で非同期に複製する multi region。違いは設定ファイルのリージョン数とメンバー数だけです。
 - **5つの整合性レベル:** Strong から Eventual まで、Cosmos DB と同じ5段階です。読み取りごとに弱めることもできます。
 - **動かしたまま構成を変える:** 物理パーティションごとの書き込みリージョンを、計画・強制・自動のフェイルオーバーで移せます。メンバーの追加・削除・交換も、アカウントを止めずに行えます。
-- **セカンダリインデックス:** 宣言したパスにインデックスを作ります。そのパスの等値・範囲・IN の条件では、条件に合うアイテムだけを読みます。
-- **1台でも複数ホストでも:** `kotoy start` は全メンバーを1台のマシンで動かします。`kotoy control` を使うと、メンバーを別々のホストに置けます。
+- **セカンダリーインデックス:** 宣言したパスにインデックスを作ります。そのパスの等値・範囲・IN の条件では、条件に合うアイテムだけを読みます。
+- **ホストに置いて動かす:** コントロールプレーン（`kotoy control`）と、ホストごとのメンバー（`kotoy node`）で動かします。試すときは、`kotoy start` が1台のマシンで全部を起動します。
 - **観察できる:** Web コンソールでメンバーを止め、リーダーの交代、複製の遅れ、フェイルオーバーを画面で確かめられます。障害を注入して整合性の約束を検査するツールもあります。
 
 ## 5分で試す
 
-JDK 25 と Python 3.9 以降を用意し、リポジトリーのルートで実行します。
+1台のマシンで、tokyo と osaka の2リージョン・各3メンバーのアカウントを動かします。JDK 25 と Python 3.9 以降を用意し、リポジトリーのルートで実行します。
 
 ```sh
 ./gradlew :server:installDist
@@ -31,20 +31,23 @@ with Client("./multi/topology.json", "osaka") as client:
     print(orders.query_items("SELECT c.id, c.total FROM c WHERE c.total >= @min", parameters={"@min": 10}))
 ```
 
-`PYTHONPATH=python` を付けて実行します。同じディレクトリーで `kotoy start` を実行し直せば、そのデータを開き直します。
+`PYTHONPATH=python` を付けて実行します。止めた後に `kotoy start ./multi` を構成のオプションなしで実行し直せば、そのデータを開き直します。
+
+`kotoy start` は、本来は別々のホストに置くコントロールプレーンとメンバーを、1台のマシンでまとめて起動します。ホストに置いて動かす手順は[ホストに置いて起動する](guides/README.md)にあります。
 
 ## 文書の地図
 
 | 知りたいこと | ページ |
 | --- | --- |
+| 分散システムの仕組みを、どの順に読み、どう動かして学ぶか | [学習の進め方](learning/README.md) · [分散システムの基礎との対応](learning/background.md) · [実験で確かめる](learning/labs.md) · [コードで追う](learning/code-tour.md) |
 | 用語（パーティション、LSN、global LSN、整合性レベル） | [基本の概念](concepts.md) |
-| 構成の選び方と起動 | [構成を選んで起動する](guides/README.md) |
+| 構成の決め方、ホストへの置き方と起動 | [ホストに置いて起動する](guides/README.md) · [コントロールプレーンを3つのサイトに置く](guides/control-plane.md) |
+| 1台のマシンで試す・テストを書く | [1台のマシンで動かす](guides/single-host.md) |
 | 読み書き、整合性レベル、エラーと再送 | [Python から読み書きする](guides/python.md) |
 | SQL の書き方 | [SQL クエリ](guides/sql.md) |
 | 画面で状態を見る、障害を起こす | [Web コンソール](guides/console.md) |
 | 書き込みリージョンを移す、メンバーを足し引きする | [動かしたまま構成を変える](guides/operations.md) |
-| メンバーを別々のホストに置く | [複数のホストで動かす](guides/multi-host.md) |
-| メンバー・ドライバー・コンソールを1つずつ起動する | [プロセスを手で起動する](guides/manual.md) |
+| コントロールプレーンなしで、メンバー・ドライバー・コンソールを1つずつ起動する | [プロセスを手で起動する](guides/manual.md) |
 | 整合性の約束を障害下で検査する | [Jepsen 風に整合性を検査する](guides/jepsen.md) |
 | コマンド、設定ファイル、プロトコル、API の一覧 | [kotoy コマンド](reference/cli.md) · [topology.json](reference/topology.md) · [ドライバーのプロトコル](reference/protocol.md) · [Python API](reference/python.md) |
 | 仕組み | [設計の全体像](architecture/overview.md) |

@@ -17,7 +17,7 @@ orders.query_items(
 ## 書ける構文
 
 ```text
-SELECT [DISTINCT] [TOP n] { * | VALUE 式 | 式 [AS 名前], ... }
+SELECT [DISTINCT] [TOP n] { * | VALUE 式 | 式 [[AS] 名前], ... }
 FROM コンテナー名 [[AS] 別名]
 [WHERE 条件]
 [GROUP BY 式, ...]
@@ -26,16 +26,17 @@ FROM コンテナー名 [[AS] 別名]
 ```
 
 - **別名:** `FROM c` の `c` がアイテムを指します。`FROM orders o` なら `o` です。プロパティーは `c.address.city`、`c["total"]`、`c.tags[0]` のように別名から書きます。
-- **SELECT の列名:** `c.total` は `total` になります。式には `AS` で名前を付けます。付けない式は `$1`、`$2` … になります。
+- **SELECT の列名:** `c.total` は `total` になります。式には `AS` で名前を付けます（`AS` は省けます）。付けない式は `$1`、`$2` … になります。
+- **コメント:** `--` から行末まではコメントです。
 - **ORDER BY と GROUP BY:** 同時には使えません。
-- **集計:** `COUNT`、`SUM`、`AVG`、`MIN`、`MAX`。GROUP BY がなければ全体で1行を返します。0件なら `COUNT` は 0 です。
+- **集計:** `COUNT`、`SUM`、`AVG`、`MIN`、`MAX`。`COUNT(*)` も書けます。GROUP BY がなければ全体で1行を返します。0件なら `COUNT` は 0 です。
 
 | 種類 | 書けるもの |
 | --- | --- |
 | 値 | 文字列（`'a'` か `"a"`）、数値、`true`、`false`、`null`、`undefined`、配列 `[1, 2]`、オブジェクト `{"k": c.id}`、パラメーター `@name` |
-| 演算子 | `+ - * / %`、文字列連結 `\|\|`、`= != <> < <= > >=`、`AND OR NOT`、`IN (...)`、`BETWEEN a AND b`、`LIKE`（`%` と `_`） |
+| 演算子 | `+ - * / %`（単項の `-` を含む）、文字列連結 `\|\|`、`= != <> < <= > >=`、`AND OR NOT`、`IN (...)`、`BETWEEN a AND b`、`LIKE`（`%` と `_`）。`NOT IN`・`NOT BETWEEN`・`NOT LIKE` も書ける |
 | 型の判定 | `IS_DEFINED`、`IS_NULL`、`IS_STRING`、`IS_NUMBER`、`IS_BOOL`、`IS_ARRAY`、`IS_OBJECT` |
-| 文字列 | `LOWER`、`UPPER`、`TRIM`、`LENGTH`、`CONCAT`、`CONTAINS`、`STARTSWITH`、`ENDSWITH`（3つ目の引数 `true` で大文字小文字を区別しない）、`INDEX_OF`、`SUBSTRING(s, 開始, 長さ)`、`REPLACE`、`TOSTRING` |
+| 文字列 | `LOWER`、`UPPER`、`TRIM`、`LENGTH`、`CONCAT`（引数は2〜16個）、`CONTAINS`、`STARTSWITH`、`ENDSWITH`（3つ目の引数 `true` で大文字小文字を区別しない）、`INDEX_OF`、`SUBSTRING(s, 開始, 長さ)`、`REPLACE`、`TOSTRING` |
 | 数値 | `ABS`、`CEILING`、`FLOOR`、`ROUND` |
 | 配列・条件 | `ARRAY_CONTAINS(配列, 値[, 部分一致])`、`ARRAY_LENGTH`、`IIF(条件, 真のとき, 偽のとき)` |
 
@@ -70,9 +71,9 @@ Cosmos DB と同じく、プロパティーがないことを `undefined`、値�
 
 ## インデックスで読むアイテムを絞る
 
-`topology.json` の `containers.<name>.indexes`（`kotoy start --indexes /status,/total`）に宣言したパスには、セカンダリインデックスができます。WHERE の最上位の AND に、そのパスと定数の `=`・`IN`・`<`・`<=`・`>`・`>=`・`BETWEEN` があれば、各パーティションはインデックスが指すアイテムだけを読みます。読んだアイテムには WHERE 全体を評価するので、結果はインデックスを使わないときと同じです。
+`topology.json` の `containers.<name>.indexes`（CLI では `--indexes /status,/total`）に宣言したパスには、セカンダリーインデックスができます。WHERE の最上位の AND に、そのパスと定数の `=`・`IN`・`<`・`<=`・`>`・`>=`・`BETWEEN` があれば、各パーティションはインデックスが指すアイテムだけを読みます。読んだアイテムには WHERE 全体を評価するので、結果はインデックスを使わないときと同じです。
 
-それ以外の条件（宣言していないパス、`OR`、関数など）では、問い合わせた範囲のアイテムをすべて読み、1件ずつ WHERE を評価します。2,000件の全件検索で、p50 は standalone で約 3 ms でした（[測定結果](../performance/single-region.md)）。使ったインデックスと読んだアイテムの数は、ドライバーの応答の `indexes`・`scanned` と、コンソールのクエリページの「統計とルーティング」に出ます。[セカンダリインデックス](../architecture/query.md#セカンダリインデックス)
+それ以外の条件（宣言していないパス、`OR`、関数など）では、問い合わせた範囲のアイテムをすべて読み、1件ずつ WHERE を評価します。2,000件の全件検索で、p50 は standalone で約 3 ms でした（[測定結果](../performance/single-region.md)）。使ったインデックスと読んだアイテムの数は、ドライバーの応答の `indexes`・`scanned` と、コンソールのクエリページの「統計とルーティング」に出ます。[セカンダリーインデックス](../architecture/query.md#セカンダリーインデックス)
 
 ## 結果をページに分けて受け取る
 
@@ -81,11 +82,14 @@ Cosmos DB と同じく、プロパティーがないことを `undefined`、値�
 ```python
 query = "SELECT c.id, c.total FROM c WHERE c.total >= @min ORDER BY c.total DESC"
 for page in orders.query_pages(query, parameters={"@min": 10}, max_item_count=100):
-    show(page)
-    token = page.continuation   # 後で続きから読むときに使う
+    show(page)                                       # 全ページを順に受け取る
 
-# 後で、別のクライアントからでも続きを読める
-page = next(orders.query_pages(query, parameters={"@min": 10}, max_item_count=100, continuation=token))
+first = next(orders.query_pages(query, parameters={"@min": 10}, max_item_count=100))
+token = first.continuation                           # 2ページ目の位置。1ページで終われば None
+
+# 後で、別のクライアントからでも続き（2ページ目）を読める
+if token is not None:
+    second = next(orders.query_pages(query, parameters={"@min": 10}, max_item_count=100, continuation=token))
 ```
 
 - **`query_items` との違い:** `query_items` は全部の行を1つのリストで返します。`max_item_count` を渡すと、内部ではページごとに要求を送り、全部つないで返します。

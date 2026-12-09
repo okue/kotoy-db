@@ -7,20 +7,22 @@
 ```python
 from kotoydb import Client, LocalAccount
 
-with Client("./multi/topology.json", "osaka") as client:   # このマシンの kotoy start で起動したアカウントに
+with Client("http://ctl:8080/", "osaka", token="...") as client:   # コントロールプレーンの URL で
     ...
 
-with Client("http://ctl:8080/", "osaka", token="...") as client:   # kotoy control のアカウントに、ほかのホストから
+with Client("./multi/topology.json", "osaka") as client:   # 1台のマシンの kotoy start が書いた topology.json で
     ...
 
-with LocalAccount("./multi", regions=("tokyo", "osaka")) as account:
+with LocalAccount("./local-test", regions=("tokyo", "osaka")) as account:
     with account.client("osaka") as client:          # コードから起動したアカウントに
         ...
 ```
 
-- **接続先:** 1つ目の引数は、`topology.json` のパスか、コントロールプレーンの URL です。URL なら、ドライバーが HTTP API から構成を読みます。`token` を省くと環境変数 `KOTOY_TOKEN` を使います。[複数のホストで動かす](multi-host.md#3-アプリから接続する)
+- **接続先:** 1つ目の引数は、コントロールプレーンの URL か、このマシンにある `topology.json` のパスです。URL なら、ドライバーが HTTP API から構成を読みます。`token` を省くと環境変数 `KOTOY_TOKEN` を使います。[アプリから接続する](README.md#3-アプリから接続する)
 
 - **リージョン:** どのリージョンのクライアントでも書き込めます。書き込みはアイテムが入る物理パーティションの書き込みリージョンへ送られ、読み取りは整合性レベルに応じて自リージョンか書き込みリージョンで行います。
+- **with で開く:** `Client` は `with` の中でだけ使えます。外で使うと `open the client with a with statement` で失敗します。
+- **プロセス:** 1つのクライアントは、ドライバーの JVM を1つ起動します。開くのに数秒かかるので、要求ごとに開かず、使い回します。
 - **スレッド:** 1つのクライアントは要求を1件ずつ処理します。並列に送るには、スレッドごとにクライアントを開きます。
 
 ## アイテムを書く・読む
@@ -45,8 +47,8 @@ orders.delete_item("o1", "c1")
 | `replace_item` | `not_found` | 置き換える |
 | `delete_item` | `not_found` | 消す |
 
-- **アイテムの条件:** JSON オブジェクトで、文字列の `id` と、文字列のパーティションキーを持ちます。コンテナー名・パーティションキー・`id` をつないだキーは、UTF-8 で 64 KiB までです。
-- **システムプロパティー:** 書き込みで付く `_lsn` と `_ts` は、送ったアイテムに含まれていても無視して付け直します。
+- **アイテムの条件:** JSON オブジェクトで、文字列の `id` と、文字列のパーティションキーを持ちます。どちらも空にできず、`\u0000` と `\uffff` を含められません。コンテナー名・パーティションキー・`id` をつないだキーは、UTF-8 で 64 KiB までです。
+- **システムプロパティー:** 書き込みで付く `_lsn` と `_ts` は、送ったアイテムに含まれていても無視して付け直します。`_ts` はミリ秒です（Cosmos DB は秒）。
 - **id とパーティションキーは変えられない:** 別の値で置き換えると、別のアイテムとして扱われます。
 
 SQL での検索は [SQL クエリ](sql.md)にあります。
@@ -80,8 +82,8 @@ print(b.lsn, b.items)                                # 1つの LSN。items は�
 ```
 
 - **確定:** `with` を抜けるときに1つの要求で送ります。1つでも条件を満たさなければ何も書かず、`WriteRejectedError` の `results` に操作ごとの判定が入ります。
-- **制限:** 全操作が同じパーティションキーを持ちます。アイテムの JSON は、UTF-8 で合計 256 KiB までです。
-- **判定は書き込み前の状態で行う:** 同じバッチで作ったアイテムを、同じバッチで置き換え・削除することはできません（`not_found` になります）。
+- **制限:** 全操作が同じパーティションキーを持ちます。操作は1〜100個、同じアイテムは1回までで、アイテムの JSON は UTF-8 で合計 256 KiB までです。これを超えたバッチは、すぐには失敗せず、30〜50 秒後に `Failed RaftClientRequest …` の `KotoyError` になります（書き込みリージョンのリーダーが命令を受け付けず、ドライバーが答えのないときと同じく送り直すため）。
+- **判定は書き込み前の状態で行う:** 各操作の条件は、バッチを適用する前の状態で判定します。同じアイテムを2回含められないので、作ったアイテムを同じバッチで置き換え・削除することもできません。
 
 仕組みは[トランザクションの分離と確定](../architecture/transactions.md)にあります。
 
@@ -111,10 +113,10 @@ orders.query_items("SELECT * FROM c", consistency="prefix")
 `session_token` は `{"物理パーティション番号": {"epoch": epoch, "lsn": LSN}}` です。そのセッションが書いた・読んだ最大の epoch と LSN です。別のクライアントに渡すと、そのクライアントでも自分の書き込みが読めます。
 
 ```python
-with account.client("tokyo") as tokyo, account.client("virginia") as virginia:
+with account.client("tokyo") as tokyo, account.client("osaka") as osaka:
     tokyo.container("orders").upsert_item({"id": "o9", "customerId": "c1", "total": 1})
-    virginia.session_token = tokyo.session_token     # virginia でも o9 が読めるまで待つ
-    print(virginia.container("orders").read_item("o9", "c1"))
+    osaka.session_token = tokyo.session_token        # osaka でも o9 が読めるまで待つ
+    print(osaka.container("orders").read_item("o9", "c1"))
 ```
 
 `clear_session()` はトークンを捨てます。Session の読み取りが、自分の書き込みを待たなくなります。
@@ -145,6 +147,8 @@ with account.client("tokyo") as tokyo, account.client("virginia") as virginia:
 
 書き込みには `request_id` を付けておき、同じ ID で送り直します。確定していれば初回の結果が返り、二重には書き込まれません。
 
+ただし、上限を超えた書き込み（バッチの操作が101個以上、同じアイテムが2回、キーが 64 KiB 超え、JSON が合計 256 KiB 超え）も、30〜50 秒後に同じ `Failed RaftClientRequest …` で失敗します。これは何度送り直しても成功しないので、送り直す前に上限を確かめます。
+
 ```python
 import uuid
 request_id = uuid.uuid4()
@@ -174,14 +178,44 @@ for partition, regions in enumerate(client.status()):
 | `lsn` | そのリージョンが適用した最後の LSN |
 | `global` | 全リージョンが適用済みと分かっている LSN。single region では `lsn` と同じ |
 | `mode` | `writer`（書き込みリージョン）か `replica`。まだ書き込みがなければ `null` |
-| `acks` | 書き込みリージョンだけ。各リージョンから報告された適用済み LSN |
+| `acks` | 書き込みリージョンでは、各リージョンから報告された適用済み LSN。複製先では空 |
 | `applied` | そのメンバーが適用した Raft ログの位置 |
 | `epoch` | そのリージョンが知っている epoch。`{"epoch", "writer", "start"}`（書き込みリージョンと、その epoch が始まった LSN）。一度もフェイルオーバーしていなければ `{"epoch": 0}` |
 | `fenced` | 計画フェイルオーバーのために書き込みを止めているか |
 | `feedStart` | change feed に残っている最初の LSN。それより前は削除済み |
-| `lost` | 強制フェイルオーバーで取り消した書き込みの数。中身は `LocalAccount.lost_writes()` で読む |
+| `lost` | 強制フェイルオーバーで取り消した書き込みの数。中身は `Account.lost_writes()` で読む |
+| `member` | 答えたメンバーの番号 |
 | `error` | そのリージョンのメンバーが答えなかった |
 
-書き込みリージョンの `lsn` との差が、そのリージョンの遅れです。メンバーごとのロールや change feed は [Web コンソール](console.md)で見られます。
+書き込みリージョンの `lsn` との差が、そのリージョンのおおよその遅れです。答えるのは各リージョンの1メンバー（ドライバーが最初に問い合わせるメンバー）なので、そのメンバーがフォロワーなら、リージョンのリーダーより遅れた値になることがあります。メンバーごとのロールや change feed は [Web コンソール](console.md)で見られます。
 
-`client.wait_ready(timeout=60)` は、全リージョンの全グループにリーダーが立つまで待ちます。`LocalAccount` は起動時にこれを呼びます。
+`client.wait_ready(timeout=60)` は、全リージョンの全グループにリーダーが立つまで待ちます。`kotoy start`（`LocalAccount`）は、同じ待ち合わせを済ませてから起動を終えます。
+
+## Cosmos DB の SDK との違い
+
+Azure Cosmos DB の Python SDK（`azure-cosmos`）で書いたコードを移すときの対応です。
+
+| Cosmos DB の SDK | kotoy-db |
+| --- | --- |
+| `CosmosClient` → `get_database_client` → `get_container_client` | `Client(URL, リージョン)` → `client.container(名前)`。データベースの階層はない |
+| `read_item` が、ないときに `CosmosResourceNotFoundError` を送出する | `read_item` は `None` を返す |
+| 例外の status code 404・409・412 | `WriteRejectedError` の `status` が `not_found`・`conflict`・`precondition_failed` |
+| 429（要求の多すぎ） | 対応するものはない。`throttled` は、Bounded staleness の遅れの上限で返る |
+| `_etag` と `match_condition` | 読んだアイテムの `_lsn` を `if_match` に渡す |
+| `execute_item_batch` | `container.batch(partition_key)` |
+| パーティションをまたぐクエリの指定 | 要らない。パーティションキーの等値条件がなければ、全パーティションに送る |
+| `query_items(…).by_page(continuation_token)` | `query_pages(…, continuation=)` |
+| 整合性レベルの `"Session"` など | 小文字の `"session"` など。`strong`・`bounded`・`session`・`prefix`・`eventual` |
+| `_ts`（秒） | `_ts`（ミリ秒） |
+| `_rid`・`_self`・`_etag`・`_attachments` | 付かない。送ったアイテムにあれば、ふつうのプロパティーとして保存する |
+
+次の機能はありません。予定は[ロードマップ](../roadmap.md#機能cosmos-db-にあって-kotoy-db-にないもの)にあります。
+
+- 実行中のコンテナーの作成・削除（コンテナーはアカウントを作るときに決める）
+- `patch_item`、`read_all_items`（`query_items("SELECT * FROM c")` か `read_partition` を使う）
+- アイテムの有効期限（TTL）
+- ストアドプロシージャー、トリガー、ユーザー定義関数。SQL の JOIN とサブクエリ
+- 文字列以外のパーティションキーと、階層パーティションキー
+- 要求ユニット（RU）とスループットの設定
+- アプリから読む change feed
+- 1つのパーティションへの、複数のリージョンからの書き込み

@@ -1,152 +1,157 @@
-# 構成を選んで起動する
+# ホストに置いて起動する
 
-kotoy-db は `kotoy start` で起動します。データディレクトリーを1つ渡すと、全メンバーのプロセスと Web コンソールを1台のマシンで起動し、Ctrl+C で全部を止めます。アプリは Python の `Client` などで接続します。メンバーを複数のホストに置くときは、[複数のホストで動かす](multi-host.md)の手順を使います。
+kotoy-db のアカウントは、コントロールプレーンと、ホストごとのメンバーで動きます。
+
+- **コントロールプレーン（`kotoy control`）:** アカウントの構成（topology）を持ち、フェイルオーバーとメンバーの変更を行います。
+- **メンバー（`kotoy node`）:** 1つのホストで1つ動き、データを Raft で複製します。
+- **アプリ:** `Client` にコントロールプレーンの URL を渡して接続します。読み書きはメンバーへ直接送ります。
+
+試す・開発する・テストするために1台のマシンで動かすときは、`kotoy start` がコントロールプレーンと全メンバーをまとめて起動します。手順は[1台のマシンで動かす](single-host.md)にあります。
+
+```mermaid
+flowchart LR
+    subgraph ctl["制御用ホスト"]
+        CP["kotoy control ./account<br/>コントロールプレーン・コンソール・HTTP API"]
+        F[("topology.json<br/>token")]
+        CP --- F
+    end
+    subgraph members["メンバーのホスト（10.0.0.1〜3）"]
+        N1["kotoy node URL … tokyo 1"]
+        N2["kotoy node URL … tokyo 2"]
+        N3["kotoy node URL … tokyo 3"]
+    end
+    subgraph app["アプリのホスト"]
+        A["Client(URL, 'tokyo')<br/>kotoy driver"]
+    end
+    N1 & N2 & N3 -. "GET /api/topology" .-> CP
+    A -. "GET /api/topology" .-> CP
+    A -- "読み書き（gRPC）" --> members
+    CP -- "フェイルオーバー・メンバーの変更（gRPC）" --> members
+```
+
+- **構成の配布:** メンバーとドライバーは、起動時に `GET /api/topology` で構成を読みます。その後も要求をコントロールプレーンに待たせておき（long poll）、フェイルオーバーやメンバーの変更があると、すぐに新しい構成を受け取ります。
+- **読み書きの経路:** ドライバーはメンバーへ直接つなぎます。コントロールプレーンは読み書きの経路に入りません。
+
+## 構成を決める
+
+アカウントを作る前に、リージョンとメンバーの置き方を決めます。リージョンと物理パーティションの数は、作った後に変えられません。メンバーは、動かしたまま足し引きできます。
+
+| 構成 | ホストの置き方 | `--hosts` の例 |
+| --- | --- | --- |
+| standalone（1 × 1） | 1台。止まっている間は読み書きできない | `local=10.0.0.1` |
+| single region（1 × 3） | 1つのリージョンに3台。別々のラックや電源に置くと、1台の故障に耐える | `tokyo=10.0.0.1,tokyo=10.0.0.2,tokyo=10.0.0.3` |
+| multi region（N × 3） | リージョンごとに3台 | `tokyo=10.0.0.1,tokyo=10.0.0.2,tokyo=10.0.0.3,osaka=10.0.1.1,osaka=10.0.1.2,osaka=10.0.1.3` |
+
+どの構成も、API・SQL・コンソールは同じです。違いは[基本の概念](../concepts.md#3つの構成)にあります。あわせて次を決めます。
+
+- **物理パーティションの数（`--partitions`）:** 書き込みを分ける単位です。作った後に変えられません。
+- **書き込みリージョン（`--write-regions`）:** multi region で、パーティションごとに書き込みを確定するリージョンです。`tokyo,osaka` なら p0 を tokyo、p1 を osaka に割り当てます（足りなければ先頭から繰り返す）。利用者の多いリージョンに置くと、書き込みがリージョン間を往復しません。
+- **整合性レベル（`--consistency`）:** [整合性レベルを選ぶ](python.md#整合性レベルを選ぶ)
+- **自動フェイルオーバー（`--auto-failover 秒`）:** multi region で、書き込みリージョンが止まったり切り離されたりしたときに、別のリージョンへ自動で移します。有効にすると、書き込みリージョンはコントロールプレーンから借りたリースの間だけ書き込みます。
+- **コントロールプレーンのレプリカ:** 1つか、3つのサイトに1つずつです。1つだと、それが止まっている間はフェイルオーバーとメンバーの変更ができません。自動フェイルオーバーを使うなら、リースも借りられなくなり、書き込みも止まります。自動フェイルオーバーを使う multi region では、3つのサイトに置きます（[コントロールプレーンを3つのサイトに置く](control-plane.md)）。
+- **コンテナー:** `--hosts` で作ると、コンテナーは `orders`（パーティションキー `/customerId`）だけです。コンテナーは作った後に足せません。ほかのコンテナーを使うときは、作る前に `DIRECTORY/topology.json` を[書いておき](../reference/topology.md)、構成のオプションを付けずに `kotoy control DIRECTORY --listen …` を実行します。グループ ID は `uuidgen` などで作ります。
 
 ## 準備
 
-JDK 25 と Python 3.9 以降を用意し、リポジトリーのルートで `kotoy` コマンドを作ります。
+- **JDK:** 全ホスト（制御用・メンバー・アプリ）に JDK 25 を入れます。アプリのホストにも要るのは、`Client` がドライバー（`kotoy driver`）を JVM のプロセスとして起動するからです。
+- **`kotoy` コマンド:** リポジトリーで `./gradlew :server:installDist` を実行すると、`server/build/install/kotoy/` に `bin/kotoy` と依存する JAR（`lib/`）ができます。このディレクトリーを各ホストに置き、`bin` を `PATH` に入れます。
+- **Python:** アプリのホストに Python 3.9 以降を入れ、`pip install ./python` で `kotoydb` を入れるか、リポジトリーの `python/` を `PYTHONPATH` に入れます。`kotoydb` は標準ライブラリーだけを使います。`Client` は、`kotoy` を引数 `executable`、環境変数 `KOTOY_BIN`、`PATH` の順に探します。
+- **メモリー:** メンバー1つと `Client` 1つが、それぞれ JVM を1つ使います。ヒープの上限を決めるときは、環境変数 `JAVA_OPTS`（例: `-Xmx1g`）を設定してから `kotoy` を起動します。`Client` には、アプリのプロセスの `JAVA_OPTS` がドライバーに引き継がれます。
 
-```sh
-./gradlew :server:installDist        # server/build/install/kotoy/bin/kotoy ができる
-export PATH="$PWD/server/build/install/kotoy/bin:$PATH"
-```
+## 1. コントロールプレーンを起動する
 
-Python のコードは `PYTHONPATH=python` を付けて実行します。`kotoydb` は標準ライブラリーだけを使います。
-
-## 構成を選ぶ
-
-| やりたいこと | 構成 | 起動コマンド |
-| --- | --- | --- |
-| 手元のアプリから保存・検索する | standalone（1 × 1） | `kotoy start ./data` |
-| 3台の複製とリーダー交代を試す | single region（1 × 3） | `kotoy start ./single --members 3` |
-| リージョン間の複製と整合性レベルを比べる | multi region（N × 3） | `kotoy start ./multi --regions tokyo,osaka --members 3 --rtt tokyo/osaka=10` |
-| パーティションごとに書き込むリージョンを分ける | multi region（N × 3） | `kotoy start ./geo --regions tokyo,osaka --write-regions tokyo,osaka --members 3 --rtt tokyo/osaka=10` |
-| メンバーを別々のホストに置く | どれでも | `kotoy control ./account --hosts tokyo=10.0.0.1,tokyo=10.0.0.2,tokyo=10.0.0.3 --listen 0.0.0.0:8080` と、各ホストの `kotoy node`（[複数のホストで動かす](multi-host.md)） |
-
-どの構成も、API・SQL・コンソールは同じです。違いは[基本の概念](../concepts.md#3つの構成)にあります。オプションの一覧は [kotoy start](../reference/cli.md#kotoy-start) にあります。
+制御用のホストで、メンバーを置くホストを `--hosts` に並べて起動します。
 
 ```console
-$ kotoy start ./multi --regions tokyo,osaka --members 3 --partitions 2 --rtt tokyo/osaka=10
-starting tokyo x3, osaka x3 with 2 partition(s) in /home/me/multi
-{"ready":true,"console":"http://127.0.0.1:52981/","directory":"/home/me/multi"}
+$ kotoy control ./account --hosts tokyo=10.0.0.1,tokyo=10.0.0.2,tokyo=10.0.0.3 --partitions 2 --listen 0.0.0.0:8080
+starting tokyo x3 with 2 partition(s) in /srv/kotoy/account
+start each member on its host, with KOTOY_TOKEN set to the token:
+  10.0.0.1: kotoy node http://ctl:8080/ DIRECTORY tokyo 1
+  10.0.0.2: kotoy node http://ctl:8080/ DIRECTORY tokyo 2
+  10.0.0.3: kotoy node http://ctl:8080/ DIRECTORY tokyo 3
+{"ready":true,"console":"http://ctl:8080/","directory":"/srv/kotoy/account","token":"/srv/kotoy/account/token","replica":1,"site":"control"}
 ```
 
-- **起動の完了:** 全メンバーが起動し、全グループにリーダーが立つと `{"ready":true,…}` を出します。`console` の URL をブラウザーで開くと [Web コンソール](console.md)が出ます。
-- **2回目以降:** 同じディレクトリーを渡すと、`topology.json` の設定のままデータを開き直します。書き込みリージョンとメンバーは、止めずに変えられます（[動かしたまま構成を変える](operations.md)）。リージョンやパーティションの数を変えるには、新しいディレクトリーで作り直します。
-- **止める:** Ctrl+C（SIGTERM）で全メンバーを止めます。`kotoy start` が強制終了されても、メンバーは後を追って終わります。
+- **`--hosts`:** 1メンバーにつき1項目を、メンバー番号の順に並べます。リージョンは最初に現れた順です。リージョンごとの台数は違ってかまいません。
+- **ポート:** 1つのメンバーは、物理パーティションごとに1つのポートで待ち受けます。既定では 7100 から連番です（2パーティションなら 7100 と 7101）。`10.0.0.1:9000` のように書くと 9000 から使います。同じホストに2つのメンバーを置くと、2つ目は前のメンバーの続きの番号を使います。
+- **トークン:** `--listen` がループバック以外なら、HTTP API はトークンを求めます。最初の起動で `DIRECTORY/token`（所有者だけが読める）を作ります。環境変数 `KOTOY_TOKEN` があれば、そちらを使います。[トークン](../reference/cli.md#トークン)
+- **ほかのオプション:** `--partitions`、`--write-regions`、`--consistency`、`--auto-failover`、`--indexes` で、[構成を決める](#構成を決める)で決めたことを渡します。一覧は [kotoy control](../reference/cli.md#kotoy-control) にあります。
+- **開き直し:** 同じディレクトリーを渡すと、`DIRECTORY/control` にある Raft のログから構成を戻して開き直します。このとき渡せるのは `--listen` だけです（3レプリカなら、最初と同じ `--peers`・`--id`・`--site` も）。`--hosts` などを付けると `only --listen applies` で起動しません。
+- **ディレクトリーの中身:** `control.json`（コントロールプレーンのレプリカの設定）、`control/`（Raft のログ）、`topology.json`（適用した最新の構成。[設定の項目](../reference/topology.md#作成後に変えられるもの)は、書き換えて開き直すと反映される）、`token` です。
 
-## 接続する
+## 2. 各ホストでメンバーを起動する
 
-`kotoy start` が書いた `topology.json` とリージョンを `Client` に渡します。
+`DIRECTORY/token` の中身を各ホストに渡し、`KOTOY_TOKEN` に入れて `kotoy node` を起動します。URL には、コントロールプレーンに届く名前かアドレスを使います。
+
+```sh
+export KOTOY_TOKEN='（制御用ホストの ./account/token の中身）'
+kotoy node http://ctl:8080/ /var/lib/kotoy/tokyo-n1 tokyo 1
+```
+
+- **待ち受け:** 構成に書かれた自分のアドレス（`10.0.0.1:7100` など）で待ち受けます。NAT の内側などで、そのアドレスがホストのネットワークインターフェースにないときは、`--bind 0.0.0.0` を付けます。
+- **起動の完了:** 全パーティションのグループに参加すると、`{"ready":true,"region":"tokyo","member":1,"host":"10.0.0.1"}` を1行出します。
+- **構成の保存:** 最後に受け取った構成を `DIRECTORY/topology.json` に書きます。コントロールプレーンが止まっていても、これを使って起動し直せます。そのため、トークンの誤りなどで構成を読めないときも、保存した構成で起動します（[うまくいかないとき](#うまくいかないとき)）。
+- **再起動:** 同じディレクトリーを渡すと、続きのログから再開します。ディレクトリーには、グループ ID・メンバー番号・アドレスが記録されていて、構成と違えば起動しません。
+- **常駐:** プロセスの監視と再起動は、systemd などに任せます。
+
+## 3. アプリから接続する
+
+アプリのホストでも、コントロールプレーンの URL とトークンを渡します。
 
 ```python
-from kotoydb import Client
+from kotoydb import Account
 
-with Client("./multi/topology.json", "osaka") as client:
-    orders = client.container("orders")          # パーティションキーは /customerId
-    orders.upsert_item({"id": "o1", "customerId": "c1", "total": 30})       # tokyo で確定する
-    print(orders.query_items("SELECT VALUE c.total FROM c WHERE c.customerId = 'c1'"))   # Session: [30]
+account = Account("http://ctl:8080/", token="...")     # token を省くと KOTOY_TOKEN を使う
+with account.client("tokyo") as client:                 # Client("http://ctl:8080/", "tokyo", token="...") と同じ
+    client.wait_ready()
+    client.container("orders").upsert_item({"id": "o1", "customerId": "c1", "total": 30})
 ```
 
-- **書き込み:** どのリージョンのクライアントからでも書けます。アイテムが入る物理パーティションの書き込みリージョンで確定し、change feed で他のリージョンへ複製されます。既定では全パーティションの書き込みリージョンが最初のリージョン（この例では tokyo）です。
-- **書き込みリージョンを分ける:** `--write-regions tokyo,osaka` は p0 を tokyo、p1 を osaka に割り当てます（足りなければ先頭から繰り返す）。osaka のクライアントが p1 に入るアイテムを書くと、リージョン間の往復なしに osaka で確定します。どのアイテムがどのパーティションに入るかはパーティションキーのハッシュで決まります。
-- **読み取り:** クライアントのリージョンで読みます。`consistency="eventual"` などで、そのリージョンのメンバーから弱いレベルで読めます。[Python から読み書きする](python.md)
-- **`--rtt`:** リージョン間の呼び出しの前後に加える擬似的な往復遅延です。`kotoy start` では、すべてのプロセスが同じマシンのループバックで動くので、これでリージョン間の距離を再現します。
+- **ドライバー:** `Client` は、アプリのホストで `kotoy driver` を子プロセスとして起動します。ドライバーは構成を URL から読み、メンバーへ直接つなぎます。
+- **書き込みと読み取り:** どのリージョンのクライアントからでも書けます。書き込みは、アイテムが入る物理パーティションの書き込みリージョンで確定し、change feed で他のリージョンへ複製されます。読み取りは、整合性レベルに応じて自リージョンか書き込みリージョンで行います。[Python から読み書きする](python.md)
+- **複数のレプリカ:** コントロールプレーンが3レプリカなら、`Account(["http://ctl-tokyo:8080/", "http://ctl-osaka:8080/"])` のように URL を並べます。答えないレプリカは飛ばします。1つ渡せば、ほかのレプリカの URL は構成から分かります。
+- **Web コンソール:** ブラウザーで `http://ctl:8080/` を開くと、トークンを聞かれます。入力したトークンは、そのタブを閉じるまで残ります。[Web コンソール](console.md)
 
-メンバーが止まったときの振る舞いは、構成によって次のように違います。
+動かした後のフェイルオーバーとメンバーの変更は、[動かしたまま構成を変える](operations.md)にあります。
+
+## メンバーが止まったとき
 
 | 構成 | メンバーが止まったとき |
 | --- | --- |
 | standalone | 1台のログと RocksDB に同期書き込みしてから応答する。メンバーが止まっている間は読み書きできない |
-| single region | 残り2台で読み書きを続ける。止めたのがリーダーなら、新しいリーダーが決まるまでの数秒間、書き込みは失敗し得る。[エラーと再送](python.md#エラーと再送) |
+| single region | 残り2台で読み書きを続ける。止まったのがリーダーなら、新しいリーダーが決まるまでの数秒間、書き込みは失敗し得る。[エラーと再送](python.md#エラーと再送) |
 | multi region | パーティションごとに、その書き込みリージョンの過半数が動いていれば書き込める。書き込みリージョンが丸ごと止まったら、[フェイルオーバー](operations.md#書き込みリージョンを移す)で別のリージョンへ移す（`--auto-failover` なら自動）。他のリージョンが止まると、Strong と Bounded staleness の書き込みは待たされ、戻らなければ時間切れや `throttled` になる |
 
-## コードから起動する（LocalAccount）
+## 通信と開けるポート
 
-テストや実験のスクリプトでは、`LocalAccount` で起動から停止までをコードに書けます。`LocalAccount` は `topology.json` を書き出して `kotoy start` を実行し、全グループにリーダーが立つまで待ちます。`with` を抜けると止めます。
-
-```python
-from kotoydb import LocalAccount
-
-rtt = {"tokyo/osaka": 10, "tokyo/virginia": 150, "osaka/virginia": 160}
-with LocalAccount("./multi", regions=("tokyo", "osaka", "virginia"), partitions=2, rtt_ms=rtt) as account:
-    with account.client("virginia") as client:
-        orders = client.container("orders")
-        orders.create_item({"id": "o1", "customerId": "c1", "total": 30})
-        account.stop_node("osaka", 1)                # 強制終了しても、残り2台で続ける
-        print(orders.read_item("o1", "c1"))
-    print(account.console())                         # Web コンソールの URL
-```
-
-3リージョン・2パーティションなら、9プロセスが6つの Raft グループ（各3メンバー）を作ります。`kotoy start` のオプションにない設定（コンテナー、Bounded staleness の上限、待ち時間）も指定できます。
-
-## LocalAccount の引数
-
-| 引数 | 既定値 | 意味 |
+| 通信 | プロトコル | 宛先のポート |
 | --- | --- | --- |
-| `directory` | 必須 | データディレクトリー。なければ作る |
-| `regions` | `("tokyo", "osaka")` | リージョン名の並び |
-| `write_region` | `regions` の先頭 | 全パーティションの書き込みリージョン |
-| `write_regions` | なし | パーティションごとの書き込みリージョン。p0, p1, … に順に割り当てる。`write_region` より優先する |
-| `partitions` | `2` | 物理パーティションの数 |
-| `members` | `3` | 作成時のグループごとのメンバー数。`1` か `3`。あとから `add_member` などで変えられる |
-| `consistency` | `"session"` | アカウントの整合性レベル |
-| `containers` | `{"orders": "/customerId"}` | コンテナー名とパーティションキーのパス。インデックスも作るときは `{"orders": {"partitionKey": "/customerId", "indexes": ["/status"]}}` |
-| `rtt_ms` | なし | リージョン間の擬似 RTT。`{"tokyo/osaka": 10}` の形 |
-| `bounded_staleness` | `(100, 5.0)` | Bounded staleness の上限（版の数 K、秒数 T） |
-| `throttle_timeout_ms` | `10000` | Bounded で拒否された書き込みを、ドライバーが再試行し続ける時間 |
-| `strong_timeout_ms` | `10000` | Strong の書き込み・読み取りが、全リージョンへの到達を待つ時間 |
-| `auto_failover` | なし | 書き込みリージョンのグループにリーダーがない状態がこの秒数続くと、自動フェイルオーバーする |
-| `feed_retention` | `1000` | change feed に残す件数 |
-| `snapshot_entries` | `10000` | スナップショットを作る間隔（Raft ログの件数） |
-| `console_port` | `0` | Web コンソールのポート（`127.0.0.1`）。`0` は空いているポート |
-| `token` | なし | コンソールの API に求めるトークン。省くと環境変数 `KOTOY_TOKEN`。どちらもなければ求めない |
-| `executable` | 下記 | `kotoy` コマンドの場所 |
-| `faults` | `False` | `True` なら全プロセスが `directory/faults.json` を見て、`isolate(region)` と `heal()` でリージョンを切り離せる（[ネットワーク分断の注入](../reference/cli.md#ネットワーク分断の注入)） |
+| メンバー・ドライバー・ブラウザー → コントロールプレーン（構成、リース、コンソール） | HTTP | `--listen` のポート |
+| コントロールプレーンのレプリカ ↔ レプリカ（Raft） | gRPC | `--peers` に書いたポート |
+| メンバー ↔ メンバー（同じリージョンの Raft、リージョン間の change feed と ack） | gRPC | 各メンバーの 7100 から、物理パーティションの数だけ |
+| コントロールプレーン → メンバー（状態の確認、フェイルオーバー、構成の変更） | gRPC | 同上 |
+| ドライバー → メンバー（自リージョンでの読み取り、書き込みリージョンへの書き込み） | gRPC | 同上 |
 
-- **`kotoy` の場所:** `executable`、環境変数 `KOTOY_BIN`、`PATH` 上の `kotoy`、`server/build/install/kotoy/bin/kotoy` の順に探します。
-- **開き直し:** `directory` に `topology.json` があれば、その設定で開きます。このとき `regions` や `members` などの引数は使いません。書き込みリージョンとメンバーは、止めずに変えられます（`failover`、`add_member` など）。リージョンやパーティションの数を変えるには、新しいディレクトリーで作り直します。
+## 制約
 
-## データディレクトリー
-
-`kotoy start` と `LocalAccount` は、同じ形のディレクトリーを使います。
-
-```text
-./multi/topology.json            アカウントの設定。CLI や Client にそのまま渡せる
-./multi/logs/tokyo-n1.log        メンバーのプロセスごとのログ
-./multi/logs/start.log           kotoy start の出力（LocalAccount が起動したとき）
-./multi/tokyo/n1/p0/             メンバーのデータ。物理パーティションごとに Raft ログと RocksDB
-```
-
-中身の詳細は[ストレージ](../architecture/storage.md#メンバーのディレクトリー)にあります。
-
-## メンバーを止めて試す
-
-`kotoy start` は、起動したメンバーのプロセスを止めたり凍結したりできます。障害を起こして振る舞いを確かめるための操作で、画面からは [Web コンソール](console.md)の概要ページ、コードからは `LocalAccount` のメソッドで行います。メンバーの追加・削除とフェイルオーバーは[動かしたまま構成を変える](operations.md)にあります。
-
-| 操作 | `LocalAccount` のメソッド | 起きること |
-| --- | --- | --- |
-| 停止 | `stop_node(region, member)` | プロセスを強制終了する（クラッシュ相当）。データは残る |
-| 起動 | `start_node(region, member)` | 止めたメンバーを起動し直す。続きのログから再開する |
-| 一時停止 | `pause_node(region, member)` | SIGSTOP で凍結する。ソケットは開いたまま何も応答しない。長い GC 停止や通信断に近い |
-| 再開 | `resume_node(region, member)` | SIGCONT で再開する |
-| 状態 | `node_states()` | `{"tokyo/1": "running", "osaka/2": "paused", ...}` |
-
-`LocalAccount` には、ほかに次のメソッドがあります。全メソッドは [Python API](../reference/python.md#localaccount) にあります。
-
-| メソッド | 内容 |
-| --- | --- |
-| `client(region, **options)` | そのリージョンの[クライアント](python.md)を返す |
-| `console()` | Web コンソールの URL を返す |
-| `topology(name, **changes)` | 設定を変えた `topology.json` を別名で書き出し、そのパスを返す |
+- **メンバー間とレプリカ間の通信は暗号化も認証もしません。** Raft の gRPC は平文です。メンバーとレプリカのポートに届く相手は、誰でも要求を送れます。信頼できるネットワークに置き、ファイアウォールで制限します。
+- **HTTP API は平文の HTTP です。** トークンも平文で流れます。信頼できるネットワークの外から使うときは、TLS を終端するリバースプロキシを前に置きます。
+- **時計:** リースは、各ホストで経過時間を数えます。時計の進み方の違いは、待ち時間の 10% と 200 ms の余裕で吸収します。コンソールの「リクエストの流れ」は、各ホストの時刻をそのまま比べます。NTP などで時計をそろえておきます。
+- **リージョン間の遅延:** 実際のネットワークの遅延がそのままかかります。`--rtt` は、1台のマシンでリージョン間の距離を再現するための擬似的な遅延なので、離れたホストでは付けません。
 
 ## うまくいかないとき
 
 | 状況 | 原因と対処 |
 | --- | --- |
+| `kotoy node` やクライアントが `The control plane wants a token` で止まる | `KOTOY_TOKEN` が設定されていないか、コントロールプレーンのトークンと違います。制御用ホストの `DIRECTORY/token` の中身を入れます |
+| `kotoy node` が `ready` を出さずに終わる | 標準エラーの `kotoy: <理由>` を確認します。ポートの衝突、自分のアドレスがホストのネットワークインターフェースにない（`--bind 0.0.0.0` を付ける）、別のメンバーのデータディレクトリーを渡した、などがあります |
+| `kotoy node` が `Cannot read the topology from …` で止まる | コントロールプレーンに届いていません。`--listen 0.0.0.0:8080` で起動すると、表示するコマンドの URL には制御用ホストのホスト名が入ります。その名前をメンバーのホストから引けなければ、IP アドレスの URL に置き換えます |
+| `kotoy node` は動いているのに、フェイルオーバーやメンバーの変更に追従しない | 構成をコントロールプレーンから読めず、保存した `DIRECTORY/topology.json` で起動しています。`KOTOY_TOKEN` の値と、コントロールプレーンへの経路を確かめます |
+| 3レプリカのコントロールプレーンが `waiting for the topology from the other control plane replicas` のまま進まない | `--hosts` を渡したレプリカが起動していないか、`--peers` のポートにほかのレプリカから届きません。ファイアウォールを確かめます |
 | 書き込みの応答が返らなかった、結果が分からない | 同じ `request_id` で再送します。初回の結果が返り、二重には書き込まれません。[エラーと再送](python.md#エラーと再送) |
-| リーダーを止めた直後に書き込みが失敗した | 残りのメンバーが新しいリーダーを選ぶまで（数秒）失敗し得ます。同じ `request_id` で再送します。standalone では、メンバーを起動し直すまで読み書きできません |
+| リーダーが止まった直後に書き込みが失敗した | 残りのメンバーが新しいリーダーを選ぶまで（数秒）失敗し得ます。同じ `request_id` で再送します。standalone では、メンバーを起動し直すまで読み書きできません |
+| 過半数のメンバーが止まっている間、書き込みが 30 秒あまり後に `KotoyError` で失敗した | 過半数がそろわないと確定できず、ドライバーが 30 秒送り直した後に失敗します（最後に送った要求の待ちが加わるので、30〜50 秒）。結果が分からない書き込みとして扱います。メンバーを戻すと、失敗したはずの書き込みが確定していることがあるので、同じ `request_id` で再送します。[実験 1](../learning/labs.md#実験-1-過半数で確定する) |
 | 書き込みが `throttled` や時間切れになる | Bounded staleness か Strong で、遅れているリージョンがあります。`client.status()` か[コンソール](console.md)で確認します |
-| 書き込みリージョンを丸ごと止めたら、そのパーティションへの書き込みが約 30 秒後に失敗した | ドライバーは書き込みリージョンが変わるのを待って、最大 30 秒再試行します。その間に[書き込みリージョンを移す](operations.md#書き込みリージョンを移す)か、`--auto-failover` を付けて起動しておきます |
-| 一時停止したメンバーがいると、最初の読み取りが約2秒かかる | ドライバーが応答しないメンバーを待ってから次を試すためです。数秒間はそのメンバーを後回しにするので、続く読み取りは遅くなりません |
-| `did not start` で起動に失敗する | `logs/<リージョン>-n<メンバー>.log` を確認します。ポートの衝突や、別の構成で作ったディレクトリーを開いていることがあります |
+| 書き込みリージョンが丸ごと止まったら、そのパーティションへの書き込みが 30 秒あまり後に失敗した | ドライバーは書き込みリージョンが変わるのを待って、最大 30 秒再試行します。その間に[書き込みリージョンを移す](operations.md#書き込みリージョンを移す)か、`--auto-failover` を付けて起動しておきます |
+| 応答しないメンバーがいると、最初の読み取りが約2秒かかる | ドライバーが応答しないメンバーを待ってから次を試すためです。数秒間はそのメンバーを後回しにするので、続く読み取りは遅くなりません |
+| 新しいクライアントが起動しない | ドライバーは起動時に構成をコントロールプレーンから読むので、どのレプリカにも届かないと起動できません。URL とネットワークを確かめます。[コントロールプレーンが止まったとき](control-plane.md#コントロールプレーンが止まったとき) |

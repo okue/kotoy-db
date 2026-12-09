@@ -27,7 +27,7 @@
 - **`doc`:** 文字列の `id` と、パーティションキーのパスに文字列の値を持つ JSON オブジェクト。`_lsn` と `_ts` は無視して付け直す。
 - **`if_match`:** 整数。対象の `_lsn` がこれと違えば `precondition_failed`。
 - **`request_id`:** UUID の文字列。省くとドライバーが毎回新しく作る（再送しても重複を防げない）。
-- **`ops`:** `{"op": "create" | "upsert" | "replace" | "delete", "doc" | "id", "if_match"}` の配列。全操作が `partition_key` と同じパーティションキーを持つ。
+- **`ops`:** `{"op": "create" | "upsert" | "replace", "doc", "if_match"}` か `{"op": "delete", "id", "partition_key", "if_match"}` の配列（1〜100個）。各操作のパーティションキーは、バッチの `partition_key` と同じ値にする。同じアイテムは1回まで。
 
 ```json
 {"status": "ok", "lsn": 42, "epoch": 0, "items": [{"id": "o1", "customerId": "c1", "total": 30, "_lsn": 42, "_ts": 1796677254223}], "session": {"0": {"epoch": 0, "lsn": 42}}}
@@ -44,7 +44,7 @@
 | `not_write_region`・`fenced` | 書き込みリージョンが移った・移っている途中で、ドライバーが 30 秒再試行しても書き込めなかった |
 | `no_lease` | 書き込みリージョンがコントロールプレーンからリースを借りられず、ドライバーが 30 秒再試行しても書き込めなかった（[書き込みのリース](../architecture/multi-region.md#書き込みのリース)） |
 
-`ok` 以外では何も書きません。`results` は操作ごとの判定です。
+`ok` 以外では何も書きません。`results` は操作ごとの判定で、`conflict`・`not_found`・`precondition_failed` のときに入ります。ほかの status では `null` です。
 
 ## 読み取りとクエリ
 
@@ -74,7 +74,7 @@ SQL の構文は [SQL クエリ](../guides/sql.md)、実行の流れは[クエ�
 | `session` | — | セッショントークン `{"物理パーティション番号": {"epoch", "lsn"}}`。書いた・読んだ最大の epoch と LSN |
 | `set_session` | `token` | 渡したトークンと今のトークンを、epoch と LSN それぞれの大きい方にそろえ、結果のトークンを返す |
 | `clear_session` | — | トークンを空にして返す |
-| `status` | — | 物理パーティションごとに `{リージョン: {"lsn", "global", "mode", "acks", "applied", "epoch", "fenced", "feedStart", "lost"}}` の配列。答えないリージョンは `{"error": …}`。項目は[状態を確認する](../guides/python.md#状態を確認する) |
+| `status` | — | 物理パーティションごとに `{リージョン: {"lsn", "global", "mode", "acks", "applied", "epoch", "fenced", "feedStart", "lost", "member"}}` の配列。答えないリージョンは `{"error": …}`。項目は[状態を確認する](../guides/python.md#状態を確認する) |
 | `ready` | `timeout_ms`（既定 60000） | 全リージョンの全グループにリーダーが立つまで待ち、`{"ready": true}` |
 
 ## 上限と時間
@@ -84,8 +84,13 @@ SQL の構文は [SQL クエリ](../guides/sql.md)、実行の流れは[クエ�
 | キー（コンテナー名・パーティションキー・id） | UTF-8 で 64 KiB |
 | 1つの要求のアイテムの JSON の合計（UTF-8） | 256 KiB |
 | 1つの Raft 命令 | 512 KiB |
-| Raft への要求の待ち時間 | 3秒 × 最大6回（リーダーが交代すれば次のメンバーへ） |
+| 1つの書き込みの操作 | 1〜100個。同じアイテムは1回まで |
+| `if_match` | 1以上の整数 |
+| Raft への要求の待ち時間 | 3秒 × 最大6回（リーダーが交代すれば次のメンバーへ）。それでも届かない書き込みは、構成を読み直しながら 30 秒送り直す。30 秒を過ぎた後も最後の要求の待ちが続くので、エラーが返るまでは 30〜50 秒 |
 | 1メンバーへの読み取りの待ち時間 | 2秒。応答しなければ次のメンバーを試し、そのメンバーを5秒間後回しにする |
 | Session の読み取り | 自リージョンで2秒待っても追いつくメンバーがなければ、書き込みリージョンで読む |
 | Strong の待ち | `strongTimeoutMs`（既定 10 秒） |
 | Bounded の再試行 | `throttleTimeoutMs`（既定 10 秒） |
+| 1回の `doc_read` で読むアイテム | 1,000 件。残りがあれば続きを要求する |
+
+上限を超えた書き込み（キー、JSON の合計、操作の数、同じアイテムの重複）は、書き込みリージョンのリーダーが命令をログに入れる前に拒否します。ドライバーはそれを答えのない失敗と区別できないので、上の再試行を経て 30〜50 秒後に `Failed RaftClientRequest …` で失敗します。送り直しても成功しません。
